@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <UseWPF>true</UseWPF>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <ApplicationIcon>Resources\Jolly64GameAnalyser.ico</ApplicationIcon>
+    </PropertyGroup>
+    <ItemGroup>
+        <None Update="ROMs/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+        <None Update="Libraries/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <None Remove="Resources\JollyC64GameAnalyser.png" />
+    <Content Include="Resources\Jolly64GameAnalyser.ico" />
+    <EmbeddedResource WithCulture="false" Include="Core/CPU/NmosArithmetic.cs" LogicalName="NmosArithmetic.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource WithCulture="false" Include="Core/CPU/Cpu6502.cs" LogicalName="Runtime.Cpu6502.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/CPU/InstructionSet.cs" LogicalName="Runtime.InstructionSet.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/CPU/InterruptTypeEnum.cs" LogicalName="Runtime.InterruptTypeEnum.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/Bus/VirtualDisk.cs" LogicalName="Runtime.VirtualDisk.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/Bus/C64Startup.cs" LogicalName="Runtime.C64Startup.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/Bus/Bus.cs" LogicalName="Runtime.Bus.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/Hardware/C64Hardware.cs" LogicalName="Runtime.C64Hardware.cs" />
+    <EmbeddedResource WithCulture="false" Include="Core/Export/SidCapture.cs" LogicalName="Runtime.SidCapture.cs" />
+    <EmbeddedResource WithCulture="false" Include="Templates/RuntimeSettings.cs.txt" LogicalName="Runtime.RuntimeSettings.cs" />
+    <EmbeddedResource WithCulture="false" Include="Templates/RuntimeMachine.cs.txt" LogicalName="Runtime.RuntimeMachine.cs" />
+    <EmbeddedResource WithCulture="false" Include="Templates/RuntimeSid.cs.txt" LogicalName="Runtime.RuntimeSid.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Resources\JollyC64GameAnalyser.png" />
+  </ItemGroup>
+    <ItemGroup>
+        <EmbeddedResource Include="Templates/Game/ButtonTheme.xaml.txt" LogicalName="GeneratedGame.Themes/ButtonTheme.xaml" />
+        <EmbeddedResource Include="Templates/Game/Game.ico" LogicalName="GeneratedGame.Resources/Game.ico" />
+        <EmbeddedResource Include="Templates/Game/Game.png" LogicalName="GeneratedGame.Resources/Game.png" />
+    </ItemGroup>
+</Project>

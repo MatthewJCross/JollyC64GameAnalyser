@@ -1,0 +1,38 @@
+<UserControl x:Class="JollyC64GameAnalyser.Views.GraphicsView" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel Background="#151B24" TextElement.Foreground="#E4EAF0">
+        <StackPanel DockPanel.Dock="Top">
+            <WrapPanel>
+                <TextBlock Text="Mode" Margin="4"/>
+                <ComboBox ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" Width="170"/>
+                <TextBlock Text="Data address" Margin="4"/>
+                <TextBox Text="{Binding Address, UpdateSourceTrigger=PropertyChanged}" Width="65"/>
+                <TextBlock Text="Screen" Margin="4"/>
+                <TextBox Text="{Binding Screen, UpdateSourceTrigger=PropertyChanged}" Width="65"/>
+                <TextBlock Text="Colour RAM" Margin="4"/>
+                <TextBox Text="{Binding Colour, UpdateSourceTrigger=PropertyChanged}" Width="65"/>
+            </WrapPanel>
+            <WrapPanel>
+                <TextBlock Text="Background" Margin="4"/>
+                <ComboBox ItemsSource="{Binding Colours}" SelectedItem="{Binding Background}" Width="50"/>
+                <TextBlock Text="Foreground" Margin="4"/>
+                <ComboBox ItemsSource="{Binding Colours}" SelectedItem="{Binding Foreground}" Width="50"/>
+                <TextBlock Text="MC1" Margin="4"/>
+                <ComboBox ItemsSource="{Binding Colours}" SelectedItem="{Binding Multi1}" Width="50"/>
+                <TextBlock Text="MC2" Margin="4"/>
+                <ComboBox ItemsSource="{Binding Colours}" SelectedItem="{Binding Multi2}" Width="50"/>
+                <TextBlock Text="Zoom" Margin="4"/>
+                <ComboBox ItemsSource="{Binding ZoomLevels}" SelectedItem="{Binding Zoom}" Width="50"/>
+            </WrapPanel>
+            <WrapPanel>
+                <Button Content="Refresh" Command="{Binding RefreshCommand}"/>
+                <Button Content="Export PNG" Command="{Binding ExportCommand}"/>
+                <CheckBox Content="Transparent sprites" IsChecked="{Binding Transparent}" Margin="6"/>
+                <CheckBox Content="Auto refresh" IsChecked="{Binding AutoRefresh}" Margin="6"/>
+            </WrapPanel>
+            <TextBlock Text="{Binding Report}" Margin="4" TextWrapping="Wrap"/>
+        </StackPanel>
+        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+            <Image Source="{Binding Preview}" Width="{Binding DisplayWidth}" Height="{Binding DisplayHeight}" HorizontalAlignment="Left" VerticalAlignment="Top" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor" SnapsToDevicePixels="True"/>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

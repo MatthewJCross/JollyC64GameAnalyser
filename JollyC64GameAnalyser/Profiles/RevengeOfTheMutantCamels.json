@@ -1,0 +1,52 @@
+{
+    "Ranges": [
+        {
+            "Name": "CamelWalk",
+            "Kind": "sprite",
+            "Address": 12288,
+            "Count": 12,
+            "Foreground": 5,
+            "FramesPerSecond": 12.5
+        },
+        {
+            "Name": "CamelOther",
+            "Kind": "sprite",
+            "Address": 13056,
+            "Count": 7,
+            "Foreground": 5,
+            "FramesPerSecond": 0
+        },
+        {
+            "Name": "EnemyCandidates",
+            "Kind": "sprite",
+            "Address": 10240,
+            "Count": 32,
+            "Foreground": 1,
+            "FramesPerSecond": 0
+        },
+        {
+            "Name": "OtherCandidates",
+            "Kind": "sprite",
+            "Address": 13504,
+            "Count": 77,
+            "Foreground": 1,
+            "FramesPerSecond": 0
+        },
+        {
+            "Name": "Characters",
+            "Kind": "tile",
+            "Address": 8192,
+            "Count": 256,
+            "Foreground": 1,
+            "FramesPerSecond": 0
+        },
+        {
+            "Name": "Waves",
+            "Kind": "binary",
+            "Address": 26368,
+            "Count": 8400,
+            "Foreground": 1,
+            "FramesPerSecond": 0
+        }
+    ]
+}

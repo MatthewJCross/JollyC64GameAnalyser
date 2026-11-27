@@ -1,0 +1,713 @@
+using System.IO;
+using JollyC64GameAnalyser.Core.Bus;
+using JollyC64GameAnalyser.Core.CPU;
+using JollyC64GameAnalyser.Core.Hardware;
+
+namespace PROJECTNAME.Game
+{
+    internal sealed class RuntimeMachine : IBus, IDisposable
+    {
+        private readonly VirtualDisk? _disk;
+        private readonly byte[] _ram;
+        private readonly byte[] _character;
+        private readonly C64Hardware _hardware;
+        private readonly Cpu6502 _cpu;
+        private readonly TranslatedCode _translated;
+        private readonly RuntimeSid _sid;
+        private readonly bool _scanline = Environment.GetEnvironmentVariable("JOLLY_SCANLINE") != "0";
+        private readonly bool _audio = Environment.GetEnvironmentVariable("JOLLY_DISABLE_AUDIO") != "1";
+        private bool _interpreterOnly = RuntimeSettings.InterpreterOnly;
+        private readonly bool _strictDisplay = Environment.GetEnvironmentVariable("JOLLY_STRICT_DISPLAY") == "1";
+        private readonly bool _collisions = Environment.GetEnvironmentVariable("JOLLY_COLLISIONS") != "0";
+        private readonly (long Cycle, ushort Pc, byte Opcode, byte A, byte X, byte Y, byte P, byte Sp, byte Port, byte Ddr)[] _recent = new (long, ushort, byte, byte, byte, byte, byte, byte, byte, byte)[4096];
+        private int _recentNext;
+        private int _recentCount;
+        private readonly Queue<string> _history = new(8192);
+        private readonly Queue<string> _events = new(8192);
+        private readonly bool _instructionTrace = Environment.GetEnvironmentVariable("JOLLY_INSTRUCTION_TRACE") == "1";
+        private readonly bool _eventTrace = Environment.GetEnvironmentVariable("JOLLY_EVENT_TRACE") == "1";
+        private readonly bool _dmaTiming = Environment.GetEnvironmentVariable("JOLLY_DMA_TIMING") == "1";
+        private int _dmaPending;
+        private bool _runtimeTimingReady;
+        private long _badlineDmaCycles;
+        private long _spriteDmaCycles;
+        private long _dmaCycles;
+        private long _sidWrites;
+        private long _displayLines;
+        private int _frames;
+        private int _lines;
+        private bool _nmi;
+        private int _carry;
+        private long _completedVicFrames;
+        private readonly bool _alignVicFrames = Environment.GetEnvironmentVariable("JOLLY_ALIGN_VIC_FRAMES") == "1";
+        private readonly bool _startupInterpreter = Environment.GetEnvironmentVariable("JOLLY_STARTUP_INTERPRETER") != "0";
+        private bool _displayStarted;
+        private bool _stopped;
+        private bool _signalled;
+        private bool _haltLogged;
+        private bool _firstLowPc;
+        private readonly bool _ciaInputTrace = Environment.GetEnvironmentVariable("JOLLY_CIA_INPUT_TRACE") == "1";
+        private readonly HashSet<string> _ciaReads = new();
+        private bool _captureCiaReads;
+        private byte _previousJoystick;
+        private ulong _previousMatrix;
+        private string _joystickPort = RuntimeSettings.JoystickPort;
+        private long _translatedCount;
+        private long _fallbackCount;
+        public void SignalStartup()
+        {
+            if (_signalled || _stopped || _cpu.IsHalted || _cpu.Instructions == 0) return;
+            bool visible = false;
+            for (int i = 0; i < Pixels.Length; i += 4)
+                if ((Pixels[i] | Pixels[i + 1] | Pixels[i + 2]) != 0) { visible = true; break; }
+            if (!visible) return;
+            string? marker = Environment.GetEnvironmentVariable("JOLLY_STARTUP_MARKER");
+            if (string.IsNullOrEmpty(marker)) return;
+            File.WriteAllText(marker, "First runtime frame submitted");
+            _signalled = true;
+        }
+        public bool Stopped => _stopped || _cpu.IsHalted;
+        public const int Width = 384;
+        public const int Height = 272;
+        public byte[] Pixels { get; } = new byte[Width * Height * 4];
+        private readonly bool[] _foreground = new bool[320];
+        private readonly byte[] _occupied = new byte[512];
+        private long _collisionReads;
+        private readonly bool _matrixDisplay = Environment.GetEnvironmentVariable("JOLLY_MATRIX_DISPLAY") != "0";
+        private readonly bool _displayTrace = Environment.GetEnvironmentVariable("JOLLY_DISPLAY_TRACE") == "1";
+        private readonly string[] _rasterTrace = new string[312];
+        private readonly byte[] _matrix = new byte[40];
+        private readonly byte[] _matrixColour = new byte[40];
+        private readonly bool _legacyVic = Environment.GetEnvironmentVariable("JOLLY_LEGACY_VIC") == "1";
+        private readonly byte[] _drawingPixels = new byte[Width * Height * 4];
+        private readonly bool _latchedGraphics = Environment.GetEnvironmentVariable("JOLLY_LATCHED_GRAPHICS") == "1";
+        private readonly byte[] _graphicsLine = new byte[40];
+        private int _vc;
+        private byte _fetchD011;
+        private byte _fetchD018;
+        private int _vcBase;
+        private int _rowCounter;
+        private bool _matrixActive;
+        private bool _denLatched;
+        private bool _verticalBorder = true;
+        private bool _spriteVerticalBorder = true;
+        private bool _badLine;
+
+        private void AdvanceDisplay(int raster)
+        {
+            var v = _hardware.Vic;
+            if (raster == 0)
+            {
+                _vc = 0;
+                _vcBase = 0;
+                _rowCounter = 0;
+                _matrixActive = false;
+                _denLatched = false;
+                _verticalBorder = true;
+                _spriteVerticalBorder = true;
+            }
+            if (raster == 48) _denLatched = (v[17] & 16) != 0;
+            int top = (v[17] & 8) != 0 ? 51 : 55;
+            int bottom = (v[17] & 8) != 0 ? 251 : 247;
+            if (raster == bottom)
+            {
+                _verticalBorder = true;
+                _spriteVerticalBorder = true;
+            }
+            if (raster == top && (v[17] & 16) != 0)
+            {
+                _verticalBorder = false;
+                _spriteVerticalBorder = false;
+            }
+            _fetchD011 = v[17];
+            _fetchD018 = v[24];
+            _vc = _vcBase;
+            _badLine = raster >= 48 && raster <= 247 && (raster & 7) == (v[17] & 7) && (_denLatched || (!_strictDisplay && (_legacyVic || (v[17] & 16) == 0)));
+            if (!_badLine)
+            {
+                FetchGraphicsLine();
+                return;
+            }
+            // Compatibility mode exposes the first fetched character row even when DEN is clear.
+            if (!_strictDisplay && _vcBase == 0) _verticalBorder = false;
+            _rowCounter = 0;
+            _matrixActive = true;
+            int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+            int screen = bank + (v[24] >> 4) * 1024;
+            for (int column = 0; column < 40; column++)
+            {
+                int cell = (_vc + column) & 1023;
+                _matrix[column] = VicRead(screen + cell);
+                _matrixColour[column] = _hardware.Colour[cell];
+            }
+            FetchGraphicsLine();
+        }
+
+        private void FetchGraphicsLine()
+        {
+            if (!_latchedGraphics || _legacyVic || !_matrixActive)
+                return;
+
+            int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+            int chars = bank + ((_fetchD018 >> 1) & 7) * 2048;
+            int bitmap = bank + ((_fetchD018 & 8) != 0 ? 8192 : 0);
+            bool bm = (_fetchD011 & 32) != 0;
+            bool extended = !bm && (_fetchD011 & 64) != 0;
+            for (int column = 0; column < 40; column++)
+            {
+                int cell = (_vc + column) & 1023;
+                int code = extended ? _matrix[column] & 63 : _matrix[column];
+                _graphicsLine[column] = (byte)VicRead(bm ? bitmap + cell * 8 + _rowCounter : chars + code * 8 + _rowCounter);
+            }
+        }
+
+        private void FinishDisplay()
+        {
+            if (!_matrixActive) return;
+            _vc = (_vcBase + 40) & 1023;
+            if (_rowCounter == 7)
+            {
+                _vcBase = _vc;
+                _matrixActive = false;
+            }
+            else _rowCounter++;
+        }
+        private static readonly uint[] Palette = [0x000000,0xFFFFFF,0x813338,0x75CEC8,0x8E3C97,0x56AC4D,0x2E2C9B,0xEDF171,0x8E5029,0x553800,0xC46C71,0x4A4A4A,0x7B7B7B,0xA9FF9F,0x706DEB,0xB2B2B2];
+
+        public RuntimeMachine()
+        {
+            const string folder = "Data/Runtime";
+            string diskPath = Path.Combine(folder, "disk.d64");
+            if (GameAssetReader.Exists(diskPath))
+                _disk = new VirtualDisk(GameAssetReader.ReadBytes(diskPath), message => File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "runtime-disk.log"), message + Environment.NewLine));
+            _ram = GameAssetReader.ReadBytes(Path.Combine(folder, "ram.bin"));
+            _character = GameAssetReader.ReadBytes(Path.Combine(folder, "character.bin"));
+            _hardware = new C64Hardware(_ram, GameAssetReader.ReadBytes(Path.Combine(folder, "basic.bin")), GameAssetReader.ReadBytes(Path.Combine(folder, "kernal.bin")), _character);
+            _sid = new RuntimeSid(_hardware.Sid, _audio);
+            _hardware.CyclesElapsed = _sid.Tick;
+            if (!_legacyVic)
+            {
+                _hardware.DisplayFetch = raster =>
+                {
+                    AdvanceDisplay(raster);
+                    if (_runtimeTimingReady && _dmaTiming && _denLatched && _badLine)
+                    {
+                        _dmaPending += 40;
+                        _badlineDmaCycles += 40;
+                    }
+                };
+            }
+
+            _hardware.ScanlineCompleted = raster =>
+            {
+                if (raster >= 50 && raster < 250) _lines++;
+                if ((_hardware.Vic[17] & 16) != 0) _displayLines++;
+                if (_legacyVic)
+                    AdvanceDisplay(raster);
+                if (_runtimeTimingReady && _dmaTiming)
+                {
+                    var vic = _hardware.Vic;
+                    if (_legacyVic && _denLatched && _badLine)
+                    {
+                        _dmaPending += 40;
+                        _badlineDmaCycles += 40;
+                    }
+
+                    for (int sprite = 0; sprite < 8; sprite++)
+                    {
+                        int mask = 1 << sprite;
+                        int height = (vic[23] & mask) != 0 ? 42 : 21;
+                        int row = (raster - vic[sprite * 2 + 1]) & 255;
+                        if ((vic[21] & mask) != 0 && raster < 256 && row < height)
+                        {
+                            _dmaPending += 2;
+                            _spriteDmaCycles += 2;
+                        }
+                    }
+                }
+                // Use the fetched matrix for collisions when DEN is latched; retain legacy geometry otherwise.
+                if (_collisions) RenderLine(raster - 50, false, !_legacyVic && _matrixDisplay && _denLatched, true);
+                if (_scanline) RenderLine(raster - 50, true, _matrixDisplay, false);
+                if (_displayTrace)
+                {
+                    var v = _hardware.Vic;
+                    _rasterTrace[raster] = $"raster={raster}; D011={v[17]:X2}; D016={v[22]:X2}; D018={v[24]:X2}; D015={v[21]:X2}; fetchD011={_fetchD011:X2}; fetchD018={_fetchD018:X2}; VC={_vc}; VCBASE={_vcBase}; RC={_rowCounter}; badLine={_badLine}; active={_matrixActive}; border={_verticalBorder}; spriteBorder={_spriteVerticalBorder}; matrix={Convert.ToHexString(_matrix)}; colours={Convert.ToHexString(_matrixColour)}; sprites={Convert.ToHexString(v.AsSpan(0, 16))}";
+                }
+                FinishDisplay();
+                if (raster == 311)
+                {
+                    _completedVicFrames++;
+                    if (!_legacyVic && _scanline)
+                        Buffer.BlockCopy(_drawingPixels, 0, Pixels, 0, Pixels.Length);
+                }
+            };
+            _cpu = new Cpu6502(this);
+            _cpu.Reset();
+            ushort entry = ushort.Parse(GameAssetReader.ReadText(Path.Combine(folder, "entry.txt")));
+            string prgPath = Path.Combine(folder, "program.prg");
+            if (GameAssetReader.Exists(prgPath))
+            {
+                string log = Path.Combine(AppContext.BaseDirectory, "runtime-startup.log");
+                try
+                {
+                    File.WriteAllText(log, C64Startup.Launch(_cpu, _hardware, _ram, GameAssetReader.ReadBytes(prgPath), entry));
+                }
+                catch (Exception ex)
+                {
+                    File.WriteAllText(log, ex.ToString());
+                    _stopped = true;
+                }
+            }
+            else
+            {
+                _cpu.PC = entry;
+            }
+            _translated = new TranslatedCode(Read, Write);
+            _dmaPending = 0;
+            _runtimeTimingReady = true;
+        }
+
+        public byte Read(ushort address)
+        {
+            byte value = _hardware.Read(address);
+            if (_captureCiaReads && address >= 0xDC00 && address < 0xDD00 && (address & 15) <= 3 && _hardware.Bank(address) == "CIA1" && _ciaReads.Count < 128)
+            {
+                _ciaReads.Add($"PC=${_cpu.PC:X4} read ${address:X4}=${value:X2}");
+            }
+            if (_hardware.Bank(address) == "VIC" && (address & 63) is 30 or 31)
+            {
+                _collisionReads++;
+                if (value != 0) Record(_events, $"cycle={_hardware.TotalCycles} raster={_hardware.Raster} read ${address:X4}=${value:X2}");
+            }
+            return value;
+        }
+
+        public void Write(ushort address, byte value)
+        {
+            string bank = _hardware.Bank(address, true);
+            if (bank == "SID") _sidWrites++;
+            if ((_eventTrace && address is >= 0x0100 and <= 0x01FF) || (bank == "VIC" && (address & 63) is 17 or 18 or 22 or 24 or 25 or 26) || address is 0 or 1 or 0xFFFA or 0xFFFB or 0xFFFE or 0xFFFF or 0x0314 or 0x0315)
+                Record(_events, $"cycle={_hardware.TotalCycles} raster={_hardware.Raster} PC=${_cpu.PC:X4} write ${address:X4}=${value:X2} {bank}");
+            if (_eventTrace && (bank == "CIA1" || bank == "CIA2") && (address & 15) >= 4)
+                Record(_events, $"cycle={_hardware.TotalCycles} PC=${_cpu.PC:X4} write ${address:X4}=${value:X2} {bank}");
+            _hardware.Write(address, value);
+        }
+
+        private static void Record(Queue<string> queue, string value)
+        {
+            if (queue.Count == 8192) queue.Dequeue();
+            queue.Enqueue(value);
+        }
+
+        private long _irqCount;
+        private ushort _previousIrqPc;
+        private int _repeatedIrqs;
+        private bool _irqStormCaptured;
+        private long _nmiCount;
+        private int Interrupt(bool nmi)
+        {
+            if (nmi) _nmiCount++;
+            else _irqCount++;
+            ushort vector = (ushort)(nmi ? 0xFFFA : 0xFFFE);
+            Record(_events, $"cycle={_hardware.TotalCycles} {(nmi ? "NMI" : "IRQ")} PC=${_cpu.PC:X4} SP=${_cpu.SP:X2} vector=${_hardware.Read(vector, true) | (_hardware.Read((ushort)(vector + 1), true) << 8):X4}");
+            if (_eventTrace && !nmi && !_irqStormCaptured)
+            {
+                _repeatedIrqs = _previousIrqPc == _cpu.PC ? _repeatedIrqs + 1 : 1;
+                _previousIrqPc = _cpu.PC;
+                if (_repeatedIrqs >= 8)
+                {
+                    _irqStormCaptured = true;
+                    string folder = AppContext.BaseDirectory;
+                    var lines = new List<string>
+                    {
+                        $"cycle={_hardware.TotalCycles} PC=${_cpu.PC:X4} D019={_hardware.Vic[25]:X2} D01A={_hardware.Vic[26]:X2} port={_hardware.Port:X2} ddr={_hardware.Ddr:X2} IRQ={_hardware.Irq} NMI={_hardware.Nmi}",
+                        $"CIA1={_hardware.Cia1.DiagnosticState}; CIA2={_hardware.Cia2.DiagnosticState}",
+                        $"IRQ vector RAM={_ram[0x0314]:X2}{_ram[0x0315]:X2}; hardware vector={_ram[0xFFFE]:X2}{_ram[0xFFFF]:X2}"
+                    };
+                    lines.AddRange(_events);
+                    for (int i = 0; i < _recentCount; i++)
+                    {
+                        var r = _recent[(_recentNext - _recentCount + i + _recent.Length) % _recent.Length];
+                        lines.Add($"cycle={r.Cycle} PC=${r.Pc:X4} OP=${r.Opcode:X2} A={r.A:X2} X={r.X:X2} Y={r.Y:X2} P={r.P:X2} SP={r.Sp:X2} port={r.Port:X2} ddr={r.Ddr:X2}");
+                    }
+                    File.WriteAllLines(Path.Combine(folder, "runtime-irq-storm.log"), lines);
+                    File.WriteAllBytes(Path.Combine(folder, "runtime-irq-storm-ram.bin"), _ram);
+                }
+            }
+            byte oldSp = _cpu.SP;
+            byte oldP = _cpu.P;
+            int cycles = nmi ? _cpu.NonMaskableInterrupt() : _cpu.InterruptRequest();
+            Record(_events, $"interrupt result PC=${_cpu.PC:X4} SP=${oldSp:X2}->${_cpu.SP:X2} P=${oldP:X2}->${_cpu.P:X2} pushed={_ram[0x100 + oldSp]:X2}{_ram[0x100 + unchecked((byte)(oldSp - 1))]:X2}{_ram[0x100 + unchecked((byte)(oldSp - 2))]:X2} port={_hardware.Port:X2} ddr={_hardware.Ddr:X2}");
+            _cpu.Cycles += cycles;
+            return cycles;
+        }
+
+        private bool IsRamInstruction(ushort pc, int size)
+        {
+            for (int i = 0; i < size; i++)
+            {
+                if (_hardware.Bank(unchecked((ushort)(pc + i))) != "RAM")
+                    return false;
+            }
+
+            return true;
+        }
+
+        private int Step()
+        {
+            bool edge = _hardware.Nmi && !_nmi;
+            _nmi = _hardware.Nmi;
+            if (edge) return Interrupt(true);
+            if (_hardware.Irq && (_cpu.P & 4) == 0) return Interrupt(false);
+            if (_disk?.TryLoad(_cpu, _hardware, _ram) == true)
+            {
+                _fallbackCount++;
+                return 6;
+            }
+            ushort pc = _cpu.PC;
+            var op = InstructionSet.Instructions[_hardware.Read(pc, true)];
+            _recent[_recentNext] = (_hardware.TotalCycles, pc, op.Opcode, _cpu.A, _cpu.X, _cpu.Y, _cpu.P, _cpu.SP, _hardware.Port, _hardware.Ddr);
+            _recentNext = (_recentNext + 1) % _recent.Length;
+            _recentCount = Math.Min(_recentCount + 1, _recent.Length);
+            if (_instructionTrace)
+                Record(_history, $"cycle={_hardware.TotalCycles} raster={_hardware.Raster} PC=${pc:X4} OP=${op.Opcode:X2} {op.Mnemonic} A=${_cpu.A:X2} X=${_cpu.X:X2} Y=${_cpu.Y:X2} P=${_cpu.P:X2} SP=${_cpu.SP:X2} bank={_hardware.Bank(pc)}");
+            // Only fixed-cycle, non-I/O instruction fetches use the translated path.
+            bool safe = !_interpreterOnly && (!_startupInterpreter || _displayStarted) && op.Mnemonic is not ("ASL" or "LSR" or "ROL" or "ROR" or "INC" or "DEC" or "RLA" or "RRA" or "SLO" or "SRE" or "DCP" or "ISB" or "ISC") && !op.PageCrossPenalty && op.Mode != AddressingMode.Relative && op.Size > 0 && IsRamInstruction(pc, op.Size);
+            if (!_interpreterOnly && safe)
+            {
+                _translated.A = _cpu.A;
+                _translated.X = _cpu.X;
+                _translated.Y = _cpu.Y;
+                _translated.P = _cpu.P;
+                _translated.SP = _cpu.SP;
+                _translated.PC = pc;
+                if (_translated.Step())
+                {
+                    _cpu.lastPC = pc;
+                    _cpu.A = _translated.A;
+                    _cpu.X = _translated.X;
+                    _cpu.Y = _translated.Y;
+                    _cpu.P = _translated.P;
+                    _cpu.SP = _translated.SP;
+                    _cpu.PC = _translated.PC;
+                    _cpu.Cycles += op.Cycles;
+                    _cpu.Instructions++;
+                    _translatedCount++;
+                    return op.Cycles;
+                }
+            }
+            _fallbackCount++;
+            int before = _cpu.Cycles;
+            int cycles = _cpu.ExecuteInstruction();
+            return Math.Max(cycles, unchecked(_cpu.Cycles - before));
+        }
+
+        private long _lastFrameTimestamp;
+        private double _frameIntervalMs;
+        private double _frameWorkMs;
+
+        public void Frame(byte joystick, ulong matrix = 0)
+        {
+            long frameStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_lastFrameTimestamp != 0)
+                _frameIntervalMs = System.Diagnostics.Stopwatch.GetElapsedTime(_lastFrameTimestamp, frameStart).TotalMilliseconds;
+            _lastFrameTimestamp = frameStart;
+            string port = RuntimeSettings.JoystickPort;
+            bool portChanged = port != _joystickPort;
+            _joystickPort = port;
+            _interpreterOnly = RuntimeSettings.InterpreterOnly;
+            _captureCiaReads = _ciaInputTrace && (portChanged || joystick != 0 || matrix != 0 || joystick != _previousJoystick || matrix != _previousMatrix || _frames % 50 == 0);
+            _ciaReads.Clear();
+            _hardware.KeyboardMatrix = matrix;
+            if (portChanged || matrix != _previousMatrix || joystick != _previousJoystick)
+            {
+                File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "runtime-input.log"), $"frame={_frames} joystick={joystick:X2} matrix={matrix:X16} port={_joystickPort}\n");
+                _previousMatrix = matrix;
+            }
+            _hardware.Joystick1 = _joystickPort is "1" or "both" ? joystick : (byte)0;
+            _hardware.Joystick2 = _joystickPort is "2" or "both" ? joystick : (byte)0;
+            if (joystick != _previousJoystick)
+            {
+                Record(_events, $"cycle={_hardware.TotalCycles} frame={_frames} joystick={joystick:X2} port={_joystickPort}");
+                _previousJoystick = joystick;
+            }
+
+            try
+            {
+                int budget = 19656 - _carry;
+                long targetFrame = _completedVicFrames + 1;
+                while (!_stopped && !_cpu.IsHalted && (_alignVicFrames ? _completedVicFrames < targetFrame : budget > 0))
+                {
+                    ushort previousPc = _cpu.PC;
+                    byte previousSp = _cpu.SP;
+                    int cycles = Step();
+                    if (!_firstLowPc && previousPc >= 0x0200 && _cpu.PC < 0x0200)
+                    {
+                        _firstLowPc = true;
+                        File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-first-low-pc.log"), _history.Concat(new[] { $"Transition ${previousPc:X4} -> ${_cpu.PC:X4}; SP ${previousSp:X2} -> ${_cpu.SP:X2}", "--- hardware events ---" }).Concat(_events).Concat(new[] { $"Stack: {Convert.ToHexString(_ram.AsSpan(0x100, 256))}" }));
+                    }
+                    if (cycles <= 0) { _stopped = true; break; }
+                    _hardware.Tick(cycles);
+                    budget -= cycles;
+                    while (_dmaPending > 0)
+                    {
+                        int stolen = _dmaPending;
+                        _dmaPending = 0;
+                        _dmaCycles += stolen;
+                        _hardware.Tick(stolen);
+                        budget -= stolen;
+                    }
+                }
+                _carry = _alignVicFrames ? 0 : Math.Max(0, -budget);
+                if (_frames >= 50 && (_hardware.Vic[17] & 16) != 0 && _sidWrites > 1)
+                    _displayStarted = true;
+            }
+            catch (Exception ex)
+            {
+                _stopped = true;
+                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "runtime-error.log"), $"PC=${_cpu.PC:X4}\n{ex}");
+            }
+
+            if ((_stopped || _cpu.IsHalted) && !_haltLogged)
+            {
+                _haltLogged = true;
+                CaptureHalt();
+                File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-trace.log"), _history.Concat(new[] { "--- hardware events ---" }).Concat(_events).Concat(new[] { $"Stack: {Convert.ToHexString(_ram.AsSpan(0x100, 256))}" }));
+                File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "runtime-error.log"), $"\nStopped={_stopped}; Halted={_cpu.IsHalted}; PC=${_cpu.PC:X4}; lastPC=${_cpu.lastPC:X4}; instructions={_cpu.Instructions}; translated={_translatedCount}; fallback={_fallbackCount}; VIC D011=${_hardware.Vic[17]:X2} D018=${_hardware.Vic[24]:X2} D015=${_hardware.Vic[21]:X2}\n");
+            }
+
+            if (!_scanline) Render();
+            _sid.Flush();
+
+            _frameWorkMs = System.Diagnostics.Stopwatch.GetElapsedTime(frameStart).TotalMilliseconds;
+            if (_captureCiaReads)
+            {
+                string header = $"frame={_frames} PC=${_cpu.PC:X4} joy1={_hardware.Joystick1:X2} joy2={_hardware.Joystick2:X2} matrix={matrix:X16} PRA={_hardware.Cia1.Read(0, true):X2} PRB={_hardware.Cia1.Read(1, true):X2} DDRA={_hardware.Cia1.Read(2, true):X2} DDRB={_hardware.Cia1.Read(3, true):X2} uniqueReads={_ciaReads.Count}";
+                File.AppendAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-cia-input.log"), new[] { header }.Concat(_ciaReads));
+            }
+            _frames++;
+
+            if (_frames == 1 || _frames == 50 || _frames == 250 || _frames % 500 == 0)
+            {
+                File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-events.log"), _events);
+                if (visibleStartupStall()) File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "runtime-stall.log"), $"PC=${_cpu.PC:X4}; A={_cpu.A:X2}; X={_cpu.X:X2}; Y={_cpu.Y:X2}; SP={_cpu.SP:X2}; P={_cpu.P:X2}; ZP={Convert.ToHexString(_ram.AsSpan(0, 256))}; Stack={Convert.ToHexString(_ram.AsSpan(256, 256))}");
+                if (visibleStartupStall()) File.WriteAllBytes(Path.Combine(AppContext.BaseDirectory, "runtime-stall-ram.bin"), _ram);
+                if (_displayTrace) File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-display.log"), _rasterTrace.Select(line => line ?? string.Empty));
+                int visible = 0;
+                for (int i = 0; i < Pixels.Length; i += 4)
+                    if ((Pixels[i] | Pixels[i + 1] | Pixels[i + 2]) != 0) visible++;
+                File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "runtime-status.log"),
+                    $"Frame={_frames}; frameIntervalMs={_frameIntervalMs:F3}; frameWorkMs={_frameWorkMs:F3}; PC=${_cpu.PC:X4}; halted={_cpu.IsHalted}; stopped={_stopped}; instructions={_cpu.Instructions}; translated={_translatedCount}; fallback={_fallbackCount}; cycles={_hardware.TotalCycles}; raster={_hardware.Raster}; lines={_lines}; D011=${_hardware.Vic[17]:X2}; D016=${_hardware.Vic[22]:X2}; D018=${_hardware.Vic[24]:X2}; visiblePixels={visible}; scanline={_scanline}; legacyVic={_legacyVic}; latchedGraphics={_latchedGraphics}; displayTrace={_displayTrace}; strictDisplay={_strictDisplay}; interpreterOnly={_interpreterOnly}; collisions={_collisions}; collisionReads={_collisionReads}; spriteHits={_hardware.SpriteCollisionEvents}; backgroundHits={_hardware.BackgroundCollisionEvents}; displayLines={_displayLines}; audio={_audio}; sidWrites={_sidWrites}; samples={_sid.Samples}; peak={_sid.Peak}; audioOutput={_sid.OutputActive}; audioDropped={_sid.DroppedSamples}; audioUnderruns={_sid.Underruns}; audioBuffered={_sid.BufferedSamples}; audioRatio={_sid.PlaybackRatio:F5}; dmaTiming={_dmaTiming}; alignVicFrames={_alignVicFrames}; ciaInputTrace={_ciaInputTrace}; dmaCycles={_dmaCycles}; badlineDmaCycles={_badlineDmaCycles}; spriteDmaCycles={_spriteDmaCycles}; instructionTrace={_instructionTrace}; eventTrace={_eventTrace}; P={_cpu.P:X2}; IRQs={_irqCount}; NMIs={_nmiCount}; CIA1={_hardware.Cia1.DiagnosticState}; CIA2={_hardware.Cia2.DiagnosticState}\n");
+            }
+        }
+
+        private void CaptureHalt()
+        {
+            string folder = AppContext.BaseDirectory;
+            File.WriteAllBytes(Path.Combine(folder, "runtime-halt-ram.bin"), _ram);
+            byte[] mapped = new byte[65536];
+            for (int i = 0; i < mapped.Length; i++)
+                mapped[i] = _hardware.Read((ushort)i, true);
+            File.WriteAllBytes(Path.Combine(folder, "runtime-halt-mapped.bin"), mapped);
+            var lines = new List<string>();
+            lines.Add($"Frame={_frames}; cycle={_hardware.TotalCycles}; PC=${_cpu.PC:X4}; lastPC=${_cpu.lastPC:X4}; A={_cpu.A:X2}; X={_cpu.X:X2}; Y={_cpu.Y:X2}; P={_cpu.P:X2}; SP={_cpu.SP:X2}; port={_hardware.Port:X2}; ddr={_hardware.Ddr:X2}; bank={_hardware.Bank(_cpu.lastPC)}; CIA1={_hardware.Cia1.DiagnosticState}; CIA2={_hardware.Cia2.DiagnosticState}");
+            lines.Add($"Stack={Convert.ToHexString(_ram.AsSpan(256, 256))}");
+            for (int i = 0; i < _recentCount; i++)
+            {
+                var r = _recent[(_recentNext - _recentCount + i + _recent.Length) % _recent.Length];
+                lines.Add($"cycle={r.Cycle} PC=${r.Pc:X4} OP=${r.Opcode:X2} A={r.A:X2} X={r.X:X2} Y={r.Y:X2} P={r.P:X2} SP={r.Sp:X2} port={r.Port:X2} ddr={r.Ddr:X2}");
+            }
+            File.WriteAllLines(Path.Combine(folder, "runtime-halt.log"), lines);
+            File.WriteAllLines(Path.Combine(folder, "runtime-halt-events.log"), _events);
+        }
+
+        private bool visibleStartupStall() => _frames >= 50 && _sidWrites <= 1 && (_hardware.Vic[17] & 16) == 0;
+        private byte VicRead(int address) => address is >= 0x1000 and < 0x2000 or >= 0x9000 and < 0xA000 ? _character[address & 4095] : _ram[address & 65535];
+
+        private void Put(int x, int y, int colour)
+        {
+            x += 32;
+            y += 36;
+            if ((uint)x >= Width || (uint)y >= Height) return;
+            uint rgb = Palette[colour & 15];
+            int p = (y * Width + x) * 4;
+            byte[] target = !_legacyVic && _scanline ? _drawingPixels : Pixels;
+            target[p] = (byte)rgb;
+            target[p + 1] = (byte)(rgb >> 8);
+            target[p + 2] = (byte)(rgb >> 16);
+            target[p + 3] = 255;
+        }
+
+        public void SetPaused(bool paused)
+        {
+            _sid.SetPaused(paused);
+        }
+
+        public void Dispose()
+        {
+            if (_displayTrace)
+                File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "runtime-display.log"), _rasterTrace.Select(line => line ?? string.Empty));
+            _sid.Dispose();
+        }
+
+        private void RenderLine(int line, bool draw, bool matrix, bool detect)
+        {
+            var v = _hardware.Vic;
+            int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+            int screen = bank + (v[24] >> 4) * 1024;
+            int chars = bank + ((v[24] >> 1) & 7) * 2048;
+            int bitmap = bank + ((v[24] & 8) != 0 ? 8192 : 0);
+            bool bm = (v[17] & 32) != 0;
+            bool mc = (v[22] & 16) != 0;
+            int scrollX = v[22] & 7;
+            int scrollY = (v[17] & 7) - 3;
+            int sourceY = line - scrollY;
+            var foreground = _foreground;
+            var occupied = _occupied;
+            Array.Clear(foreground);
+            Array.Clear(occupied);
+            if (draw)
+                for (int x = -32; x < 352; x++) Put(x, line, v[32]);
+            bool display = !_strictDisplay || (v[17] & 16) != 0;
+            int left = (v[22] & 8) != 0 ? 0 : 7;
+            int right = (v[22] & 8) != 0 ? 320 : 311;
+            bool rowVisible = line >= 0 && line < 200 && ((v[17] & 8) != 0 || (line >= 4 && line < 196));
+            if (matrix) rowVisible = !_verticalBorder && line >= -2 && line < 202;
+            int cachedColumn = -1;
+            int code = 0;
+            int colour = 0;
+            int bits = 0;
+            bool extended = !bm && (v[17] & 64) != 0;
+            for (int x = 0; x < 320; x++)
+            {
+                int sourceX = x - scrollX;
+                if (!display || !rowVisible || x < left || x >= right)
+                {
+                    if (draw) Put(x, line, v[32]);
+                    continue;
+                }
+                if (sourceX < 0 || (matrix ? !_matrixActive : sourceY < 0 || sourceY >= 200))
+                {
+                    if (draw) Put(x, line, v[33]);
+                    continue;
+                }
+                int column = sourceX / 8;
+                if (column != cachedColumn)
+                {
+                    cachedColumn = column;
+                    int cell = matrix ? (_vc + column) & 1023 : sourceY / 8 * 40 + column;
+                    code = matrix ? _matrix[column] : VicRead(screen + cell);
+                    colour = matrix ? _matrixColour[column] : _hardware.Colour[cell];
+                    int row = matrix ? _rowCounter : sourceY % 8;
+                    bits = matrix && _latchedGraphics && !_legacyVic ? _graphicsLine[column] : VicRead(bm ? bitmap + cell * 8 + row : chars + (extended ? code & 63 : code) * 8 + row);
+                }
+                bool multi = mc && (bm || (colour & 8) != 0);
+                int n = multi ? (bits >> (6 - 2 * (sourceX % 8 / 2))) & 3 : (bits >> (7 - sourceX % 8)) & 1;
+                int c = bm ? (multi ? n switch { 0 => v[33], 1 => code >> 4, 2 => code & 15, _ => colour } : n == 0 ? code & 15 : code >> 4) : (multi ? n switch { 0 => v[33], 1 => v[34], 2 => v[35], _ => colour & 7 } : n == 0 ? v[extended ? 33 + (code >> 6) : 33] : colour);
+                if (!_legacyVic && bm && (v[17] & 64) != 0)
+                    c = 0;
+                foreground[x] = multi ? (n & 2) != 0 : n != 0;
+                if (draw) 
+                    Put(x, line, c);
+            }
+
+            for (int sprite = 7; sprite >= 0; sprite--)
+            {
+                int mask = 1 << sprite;
+                if ((v[21] & mask) == 0) continue;
+                int address = bank + VicRead(screen + 1016 + sprite) * 64;
+                int sx = v[sprite * 2] + (((v[16] >> sprite) & 1) * 256) - 24;
+                int sy = v[sprite * 2 + 1] - 50;
+                int dx = (v[29] & mask) != 0 ? 2 : 1;
+                int dy = (v[23] & mask) != 0 ? 2 : 1;
+                if (line < sy || line >= sy + 21 * dy) continue;
+                int y = (line - sy) / dy;
+                bool multi = (v[28] & mask) != 0;
+                for (int x = 0; x < 24; x++)
+                {
+                    int spriteBits = VicRead(address + y * 3 + x / 8);
+                    int n = multi ? (spriteBits >> (6 - 2 * ((x % 8) / 2))) & 3 : (spriteBits >> (7 - x % 8)) & 1;
+                    if (n == 0) continue;
+                    int c = multi ? n switch { 1 => v[37], 2 => v[39 + sprite], _ => v[38] } : v[39 + sprite];
+                    for (int xx = 0; xx < dx; xx++)
+                    {
+                        int px = sx + x * dx + xx;
+                        int slot = (px + 24) & 511;
+                        bool fg = (uint)px < 320 && foreground[px];
+                        if (detect && occupied[slot] != 0)
+                            _hardware.LatchCollision(30, (byte)(occupied[slot] | mask));
+                        occupied[slot] |= (byte)mask;
+                        if (detect && fg)
+                            _hardware.LatchCollision(31, (byte)mask);
+
+                        if (draw && ((!_spriteVerticalBorder && px >= left && px < right) || (!_strictDisplay && !_denLatched && (v[17] & 16) == 0)) && (!fg || (v[27] & mask) == 0))
+                            Put(px, line, c);
+                    }
+                }
+            }
+        }
+
+        private void Render()
+        {
+            var v = _hardware.Vic;
+            for (int y = -36; y < 236; y++)
+                for (int x = -32; x < 352; x++) Put(x, y, v[32]);
+
+            int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+            int screen = bank + (v[24] >> 4) * 1024;
+            int chars = bank + ((v[24] >> 1) & 7) * 2048;
+            int bitmap = bank + ((v[24] & 8) != 0 ? 8192 : 0);
+            bool bm = (v[17] & 32) != 0;
+            bool mc = (v[22] & 16) != 0;
+            for (int cell = 0; cell < 1000; cell++)
+            {
+                int code = VicRead(screen + cell);
+                int colour = _hardware.Colour[cell];
+                for (int y = 0; y < 8; y++)
+                {
+                    int bits = VicRead(bm ? bitmap + cell * 8 + y : chars + code * 8 + y);
+                    for (int x = 0; x < 8; x++)
+                    {
+                        bool multi = mc && (bm || (colour & 8) != 0);
+                        int n = multi ? (bits >> (6 - 2 * (x / 2))) & 3 : (bits >> (7 - x)) & 1;
+                        int c = bm ? (multi ? n switch { 0 => v[33], 1 => code >> 4, 2 => code & 15, _ => colour } : n == 0 ? code & 15 : code >> 4) : (multi ? n switch { 0 => v[33], 1 => v[34], 2 => v[35], _ => colour & 7 } : n == 0 ? v[33] : colour);
+                        Put(cell % 40 * 8 + x, cell / 40 * 8 + y, c);
+                    }
+                }
+            }
+
+            for (int s = 7; s >= 0; s--)
+            {
+                if ((v[21] & (1 << s)) == 0) 
+                continue;
+
+                int address = bank + VicRead(screen + 1016 + s) * 64;
+                int sx = v[s * 2] + (((v[16] >> s) & 1) * 256) - 24;
+                int sy = v[s * 2 + 1] - 50;
+                int dx = (v[29] & (1 << s)) != 0 ? 2 : 1;
+                int dy = (v[23] & (1 << s)) != 0 ? 2 : 1;
+                bool multi = (v[28] & (1 << s)) != 0;
+                for (int y = 0; y < 21; y++)
+                    for (int x = 0; x < 24; x++)
+                    {
+                        int bits = VicRead(address + y * 3 + x / 8);
+                        int n = multi ? (bits >> (6 - 2 * ((x % 8) / 2))) & 3 : (bits >> (7 - x % 8)) & 1;
+                        if (n == 0) continue;
+                        int c = multi ? n switch { 1 => v[37], 2 => v[39 + s], _ => v[38] } : v[39 + s];
+                        for (int yy = 0; yy < dy; yy++)
+                        for (int xx = 0; xx < dx; xx++)
+                        {
+                            int px = sx + x * dx + xx;
+                            int py = sy + y * dy + yy;
+                            int left = (v[22] & 8) != 0 ? 0 : 7;
+                            int right = (v[22] & 8) != 0 ? 320 : 311;
+                            int top = (v[17] & 8) != 0 ? 1 : 5;
+                            int bottom = (v[17] & 8) != 0 ? 201 : 197;
+                            if ((v[17] & 16) != 0 && px >= left && px < right && py >= top && py < bottom)
+                                Put(px, py, c);
+                        }
+                    }
+            }
+        }
+    }
+}

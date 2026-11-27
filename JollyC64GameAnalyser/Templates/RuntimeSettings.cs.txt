@@ -1,0 +1,100 @@
+using System.IO;
+using System.Text.Json;
+
+namespace PROJECTNAME.Game
+{
+    internal static class RuntimeSettings
+    {
+        private sealed record Options(string JoystickPort, bool InterpreterOnly, string InputMode = "combined", double Volume = 1.0, int HostFps = 50);
+        private static readonly string SettingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), typeof(RuntimeSettings).Assembly.GetName().Name!, GameIdentity(), "runtime-settings.json");
+        private static string GameIdentity()
+        {
+            const string folder = "Data/Runtime";
+            foreach (string name in new[] { "disk.d64", "program.prg", "ram.bin" })
+            {
+                string path = Path.Combine(folder, name);
+                if (GameAssetReader.Exists(path))
+                    return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(GameAssetReader.ReadBytes(path)));
+            }
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(AppContext.BaseDirectory)));
+        }
+
+        private static Options _options = Load();
+
+        public static string JoystickPort => Volatile.Read(ref _options).JoystickPort;
+        public static bool InterpreterOnly => Volatile.Read(ref _options).InterpreterOnly;
+
+        public static string InputMode => Volatile.Read(ref _options).InputMode;
+        public static int HostFps => Volatile.Read(ref _options).HostFps;
+        public static void SetHostFps(int fps)
+        {
+            if (fps is 50 or 60 or 100 or 120)
+                Save(Volatile.Read(ref _options) with { HostFps = fps });
+        }
+
+        public static double Volume => Volatile.Read(ref _options).Volume;
+
+        public static void CycleInputMode()
+        {
+            var current = Volatile.Read(ref _options);
+            Save(current with { InputMode = current.InputMode switch { "combined" => "keyboard", "keyboard" => "joystick", _ => "combined" } });
+        }
+
+        public static void SetVolume(double volume)
+        {
+            Save(Volatile.Read(ref _options) with { Volume = Math.Clamp(volume, 0, 1) });
+        }
+
+        private static bool Valid(string? port) => port is "1" or "2" or "both";
+
+        private static Options Load()
+        {
+            var options = new Options("2", false);
+            foreach (string path in new[] { "Data/Runtime/input-settings.json", SettingsPath })
+            {
+                try
+                {
+                    string? json = path == SettingsPath ? (File.Exists(path) ? File.ReadAllText(path) : null) : (GameAssetReader.Exists(path) ? GameAssetReader.ReadText(path) : null);
+                    if (json is not null && JsonSerializer.Deserialize<Options>(json) is Options saved && Valid(saved.JoystickPort))
+                    {
+                        options = saved;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    System.Diagnostics.Debug.WriteLine(ex);
+                }
+            }
+            string? port = Environment.GetEnvironmentVariable("JOLLY_JOYSTICK_PORT");
+            string? interpreter = Environment.GetEnvironmentVariable("JOLLY_INTERPRETER_ONLY");
+            string? mode = Environment.GetEnvironmentVariable("JOLLY_INPUT_MODE") ?? options.InputMode;
+            return new Options(Valid(port) ? port! : options.JoystickPort, interpreter is "0" or "1" ? interpreter == "1" : options.InterpreterOnly, mode is "keyboard" or "joystick" or "combined" ? mode : "combined", Math.Clamp(options.Volume, 0, 1), options.HostFps is 50 or 60 or 100 or 120 ? options.HostFps : 50);
+        }
+
+        public static void CyclePort()
+        {
+            var current = Volatile.Read(ref _options);
+            Save(current with { JoystickPort = current.JoystickPort switch { "1" => "2", "2" => "both", _ => "1" } });
+        }
+
+        public static void ToggleInterpreter()
+        {
+            var current = Volatile.Read(ref _options);
+            Save(current with { InterpreterOnly = !current.InterpreterOnly });
+        }
+
+        private static void Save(Options options)
+        {
+            Volatile.Write(ref _options, options);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+                File.WriteAllText(SettingsPath, JsonSerializer.Serialize(options));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+            }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+<UserControl x:Class="JollyC64GameAnalyser.Views.GameAnalyserView" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel Margin="8">
+        <StackPanel DockPanel.Dock="Top">
+            <WrapPanel>
+                <ComboBox ItemsSource="{Binding Analysers}" SelectedItem="{Binding SelectedAnalyser}" DisplayMemberPath="Name" Width="270" Height="30"/>
+                <Button Content="Detect" Command="{Binding DetectCommand}"/>
+                <TextBlock Text="Start / end (hex)" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                <TextBox Width="65" Height="30" Text="{Binding Start, UpdateSourceTrigger=PropertyChanged}" Margin="4,0,0,0"/>
+                <TextBox Width="65" Height="30" Text="{Binding End, UpdateSourceTrigger=PropertyChanged}" Margin="4,0,0,0"/>
+                <Button Content="Extract rooms" Command="{Binding ExtractCommand}"/>
+            </WrapPanel>
+            <WrapPanel>
+                <Button Content="Go to room address" Command="{Binding NavigateCommand}"/>
+                <Button Content="Export JSON" Command="{Binding ExportCommand}"/>
+                <Button Content="Export selected raw record" Command="{Binding RawCommand}"/>
+            </WrapPanel>
+            <TextBlock Text="Experimental decoding. Exit bytes and tile meanings are not verified." TextWrapping="Wrap" Margin="4"/>
+        </StackPanel>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="5"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <DataGrid ItemsSource="{Binding Rooms}" SelectedItem="{Binding Selected}" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Address" Binding="{Binding AddressHex}"/>
+                    <DataGridTextColumn Header="Room" Binding="{Binding Name}" Width="*"/>
+                    <DataGridTextColumn Header="Bytes" Binding="{Binding CompressedSize}"/>
+                    <DataGridTextColumn Header="Candidate exits" Binding="{Binding ExitHex}"/>
+                </DataGrid.Columns>
+            </DataGrid>
+            <GridSplitter Grid.Row="1" Height="5" HorizontalAlignment="Stretch"/>
+            <TabControl Grid.Row="2">
+                <TabItem Header="Room preview">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top">
+                            <WrapPanel>
+                                <Button Content="Previous" Command="{Binding PreviousCommand}"/>
+                                <Button Content="Next" Command="{Binding NextCommand}"/>
+                                <ComboBox Width="65" Height="30" ItemsSource="{Binding TileSizes}" SelectedItem="{Binding TileSize}"/>
+                                <TextBlock Text="Palette indices" Margin="4,0,0,0"/>
+                                <TextBox Width="100" Height="30" Text="{Binding Colours}" Margin="4,0,0,0"/>
+                                <TextBlock Text="Optional 32-byte bitmap hex" Margin="4,0,0,0"/>
+                                <TextBox Width="220" Height="30" Text="{Binding Patterns}" Margin="4,0,0,0"/>
+                                <Button Content="Refresh" Command="{Binding RefreshPreviewCommand}"/>
+                            </WrapPanel>
+                            <WrapPanel>
+                                <TextBlock Text="X / Y"/>
+                                <TextBox Width="40" Height="30" Text="{Binding TileX}" Margin="4,0,0,0"/>
+                                <TextBox Width="40" Height="30" Text="{Binding TileY}" Margin="4,0,0,0"/>
+                                <Button Content="Inspect tile" Command="{Binding InspectCommand}"/>
+                                <TextBlock Text="{Binding TileInfo}"/>
+                                <Button Content="PNG" Command="{Binding PngCommand}"/>
+                                <Button Content="Editor map + atlas" Command="{Binding MapCommand}"/>
+                                <Button Content="Batch export" Command="{Binding BatchCommand}"/>
+                            </WrapPanel>
+                            <TextBlock Text="{Binding PreviewStatus}"/>
+                            <TextBlock Text="{Binding Selected.ExitHex}"/>
+                        </StackPanel>
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                            <Image Source="{Binding Preview}" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                        </ScrollViewer>
+                    </DockPanel>
+                </TabItem>
+                <TabItem Header="Raw data">
+                    <TextBox Text="{Binding Details, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                </TabItem>
+            </TabControl>
+        </Grid>
+    </DockPanel>
+</UserControl>

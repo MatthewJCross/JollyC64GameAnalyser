@@ -1,0 +1,320 @@
+using NAudio.Wave;
+using System.IO;
+
+namespace PROJECTNAME.Game
+{
+    // Sample-clock approximation of the SID; register writes are instruction-timed.
+    internal sealed class RuntimeSid : IDisposable
+    {
+        private const int Rate = 48000;
+        private const int Clock = 985248;
+        private readonly byte[] _regs;
+        private readonly double[] _phase = new double[3];
+        private readonly double[] _env = new double[3];
+        private readonly bool[] _gate = new bool[3];
+        private readonly bool[] _decay = new bool[3];
+        private readonly uint[] _noise = [0x7FFFF8, 0x7FFFF8, 0x7FFFF8];
+        private readonly bool[] _wrapped = new bool[3];
+        private readonly bool[] _noiseClock = new bool[3];
+        private bool _playing;
+        private double _dcInput, _dcOutput, _volume;
+        public long DroppedSamples => _buffer.Dropped;
+        private readonly AdaptiveBuffer _buffer = new();
+        private WaveFileWriter? _recording;
+        public long Underruns => _buffer.Underruns;
+        public int BufferedSamples => _buffer.Count;
+        public double PlaybackRatio => _buffer.Ratio;
+        private const int Oversample = 4;
+        private const int SynthesisRate = Rate * Oversample;
+        private int _subsamples;
+        private double _sum, _antiAlias;
+        private WaveOut? _output;
+        public long Samples { get; private set; }
+        public int Peak { get; private set; }
+        public bool OutputActive => _output is not null;
+        private int _clock;
+        private double _low, _band;
+        private static readonly int[] Attack = [2, 8, 16, 24, 38, 56, 68, 80, 100, 250, 500, 800, 1000, 3000, 5000, 8000];
+        private static readonly int[] Decay = [6, 24, 48, 72, 114, 168, 204, 240, 300, 750, 1500, 2400, 3000, 9000, 15000, 24000];
+
+        public RuntimeSid(byte[] regs, bool enabled)
+        {
+            _regs = regs;
+            if (Environment.GetEnvironmentVariable("JOLLY_AUDIO_RECORD") == "1")
+                _recording = new WaveFileWriter(Path.Combine(AppContext.BaseDirectory, "runtime-audio.wav"), new WaveFormat(Rate, 16, 1));
+
+            if (!enabled) return;
+            try
+            {
+                _output = new WaveOut();
+                _output.Init(_buffer);
+                // Start only after the producer has filled the initial buffer.
+            }
+            catch (Exception ex)
+            {
+                _output?.Dispose();
+                _output = null;
+                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "audio-error.log"), ex.ToString());
+            }
+        }
+
+        public void Tick(int cycles)
+        {
+            _clock += cycles * SynthesisRate;
+            while (_clock >= Clock)
+            {
+                _clock -= Clock;
+                _antiAlias += .32 * (Sample() - _antiAlias);
+                _sum += _antiAlias;
+                if (++_subsamples != Oversample) 
+                    continue;
+
+                short sample = (short)Math.Clamp(_sum / Oversample, -32768, 32767);
+                _sum = 0;
+                _subsamples = 0;
+                Samples++;
+                Peak = Math.Max(Peak, Math.Abs((int)sample));
+                if (_output is not null) 
+                    _buffer.Push(sample);
+
+                _recording?.WriteSample(sample / 32768f);
+            }
+        }
+
+        private short Sample()
+        {
+            double direct = 0, filtered = 0;
+            // Advance all oscillators before applying inter-voice modulation.
+            for (int i = 0; i < 3; i++)
+            {
+                int b = i * 7;
+                int control = _regs[b + 4];
+                double next = _phase[i] + (_regs[b] | _regs[b + 1] << 8) * (double)Clock / (16777216.0 * SynthesisRate);
+                _wrapped[i] = next >= 1 && (control & 8) == 0;
+                _phase[i] = (control & 8) != 0 ? 0 : next % 1;
+                if ((control & 8) != 0) 
+                    _noise[i] = 0x7FFFF8;
+            }
+
+            for (int i = 0; i < 3; i++)
+            {
+                int source = (i + 2) % 3;
+                if ((_regs[i * 7 + 4] & 2) != 0 && _wrapped[source])
+                    _phase[i] = 0;
+            }
+
+            for (int i = 0; i < 3; i++)
+            {
+                int b = i * 7;
+                int control = _regs[b + 4];
+                bool gate = (control & 1) != 0;
+                if (gate && !_gate[i])
+                    _decay[i] = false;
+
+                _gate[i] = gate;
+                double sustain = (_regs[b + 6] >> 4) / 15.0;
+                if (!gate) _env[i] = Math.Max(0, _env[i] - 1000.0 * Math.Max(.06, _env[i]) / (SynthesisRate * Decay[_regs[b + 6] & 15]));
+                else if (!_decay[i])
+                {
+                    _env[i] = Math.Min(1, _env[i] + 1000.0 / (SynthesisRate * Attack[_regs[b + 5] >> 4]));
+                    if (_env[i] >= 1) 
+                        _decay[i] = true;
+                }
+                else if (_env[i] > sustain) 
+                    _env[i] = Math.Max(sustain, _env[i] - 1000.0 * Math.Max(.06, _env[i]) / (SynthesisRate * Decay[_regs[b + 5] & 15]));
+
+                double p = _phase[i];
+                bool noiseClock = (((int)(p * 16777216)) & 0x80000) != 0;
+                if (noiseClock && !_noiseClock[i] && (control & 8) == 0)
+                {
+                    uint n = _noise[i];
+                    _noise[i] = ((n << 1) | (((n >> 22) ^ (n >> 17)) & 1)) & 0x7FFFFF;
+                }
+
+                _noiseClock[i] = noiseClock;
+                int bits = 4095;
+                if ((control & 16) != 0)
+                {
+                    double t = (control & 4) != 0 && _phase[(i + 2) % 3] >= .5 ? (p + .5) % 1 : p;
+                    bits &= (int)((1 - 2 * Math.Abs(t - .5)) * 4095);
+                }
+
+                if ((control & 32) != 0)
+                    bits &= (int)(p * 4095);
+
+                if ((control & 64) != 0) 
+                    bits &= p >= (_regs[b + 2] | (_regs[b + 3] & 15) << 8) / 4096.0 ? 4095 : 0;
+
+                if ((control & 128) != 0)
+                {
+                    uint n = _noise[i];
+                    int noise = (int)(((n >> 15) & 128) | ((n >> 13) & 64) | ((n >> 10) & 32) | ((n >> 7) & 16) | ((n >> 5) & 8) | ((n >> 4) & 4) | ((n >> 2) & 2) | ((n >> 2) & 1));
+                    bits &= noise << 4;
+                }
+
+                double wave = (control & 240) == 0 ? 0 : bits / 2047.5 - 1;
+                double value = (control & 8) != 0 ? 0 : wave * _env[i];
+                if ((_regs[23] & (1 << i)) != 0) 
+                    filtered += value;
+                else if (i != 2 || (_regs[24] & 128) == 0)
+                    direct += value;
+            }
+
+            double cutoff = 30 + ((_regs[21] & 7) | _regs[22] << 3) * 5.0;
+            double f = Math.Min(.8, 2 * Math.Sin(Math.PI * cutoff / SynthesisRate));
+            double high = filtered - _low - (1.5 - (_regs[23] >> 4) * .07) * _band;
+            _band = Math.Clamp(_band + f * high, -8, 8);
+            _low = Math.Clamp(_low + f * _band, -8, 8);
+            if ((_regs[24] & 16) != 0) 
+                direct += _low;
+
+            if ((_regs[24] & 32) != 0)
+                direct += _band;
+
+            if ((_regs[24] & 64) != 0)
+                direct += high;
+
+            _volume += ((_regs[24] & 15) / 15.0 - _volume) * .02;
+            double input = direct / 3 * _volume;
+            _dcOutput = input - _dcInput + .99925 * _dcOutput;
+            _dcInput = input;
+
+            return (short)Math.Clamp(_dcOutput * 24000, -32768, 32767);
+        }
+
+        private double _hostVolume = -1;
+
+        private bool _paused;
+
+        public void SetPaused(bool paused)
+        {
+            if (_paused == paused)
+                return;
+            _paused = paused;
+            if (_playing && _output is not null)
+            {
+                if (paused)
+                    _output.Pause();
+                else
+                    _output.Play();
+            }
+        }
+
+        public void Flush()
+        {
+            double volume = RuntimeSettings.Volume;
+            if (_output is not null && volume != _hostVolume)
+            {
+                _output.Volume = (float)volume;
+                _hostVolume = volume;
+            }
+            if (!_playing && _output is not null && _buffer.Count >= Rate / 5)
+            {
+                _output.Play();
+                _playing = true;
+            }
+        }
+
+        public void Dispose()
+        {
+            _output?.Stop();
+            _output?.Dispose();
+            _output = null;
+            _recording?.Dispose();
+            _recording = null;
+        }
+
+        private sealed class AdaptiveBuffer : IWaveProvider
+        {
+            private readonly object _sync = new();
+            private readonly short[] _ring = new short[Rate];
+            private int _read, _write, _count;
+            private double _fraction, _last, _gain, _ratio = 1;
+            private bool _recovering;
+            private long _underruns, _dropped;
+            public WaveFormat WaveFormat { get; } = new(Rate, 16, 1);
+            public int Count { get { lock (_sync) return _count; } }
+            public long Underruns { get { lock (_sync) return _underruns; } }
+            public long Dropped { get { lock (_sync) return _dropped; } }
+            public double Ratio { get { lock (_sync) return _ratio; } }
+            public void Push(short sample)
+            {
+                lock (_sync)
+                {
+                    if (_count == _ring.Length)
+                    {
+                        _dropped++;
+                        return;
+                    }
+                    _ring[_write] = sample;
+                    _write = (_write + 1) % _ring.Length;
+                    _count++;
+                }
+            }
+
+            public int Read(Span<byte> buffer)
+            {
+                byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(buffer.Length);
+
+                try
+                {
+                    int bytesRead = Read(rented, 0, buffer.Length);
+
+                    rented.AsSpan(0, bytesRead).CopyTo(buffer);
+
+                    return bytesRead;
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            public int Read(byte[] buffer, int offset, int count)
+            {
+                lock (_sync)
+                {
+                    double target = 1 + Math.Clamp((_count - Rate * .2) / (Rate * .2) * .04, -.04, .04);
+                    _ratio += .12 * (target - _ratio);
+                    for (int i = 0; i + 1 < count; i += 2)
+                    {
+                        if (!_recovering && _count < 3)
+                        {
+                            _underruns++;
+                            _recovering = true;
+                        }
+
+                        if (_recovering && _count >= Rate / 10)
+                        {
+                            _recovering = false;
+                            _fraction = 0;
+                        }
+
+                        if (_recovering)
+                        {
+                            _gain = Math.Max(0, _gain - 1.0 / 240);
+                        }
+                        else
+                        {
+                            _gain = Math.Min(1, _gain + 1.0 / 240);
+                            _last = _ring[_read] + (_ring[(_read + 1) % _ring.Length] - _ring[_read]) * _fraction;
+                            _fraction += _ratio;
+                            int advance = (int)_fraction;
+                            _fraction -= advance;
+                            _read = (_read + advance) % _ring.Length;
+                            _count -= advance;
+                        }
+
+                        short value = (short)Math.Clamp(_last * _gain, -32768, 32767);
+                        buffer[offset + i] = (byte)value;
+                        buffer[offset + i + 1] = (byte)(value >> 8);
+                    }
+                    if ((count & 1) != 0) 
+                        buffer[offset + count - 1] = 0;
+
+                    return count;
+                }
+            }
+        }
+    }
+}

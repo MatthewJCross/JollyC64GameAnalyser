@@ -1,0 +1,134 @@
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace PROJECTNAME.Game
+{
+    internal sealed class RuntimeClock : IDisposable
+    {
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint period);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint period);
+
+        private readonly RuntimeMachine _machine;
+        private readonly Thread _thread;
+        private readonly object _sync = new();
+        private readonly byte[][] _buffers = Enumerable.Range(0, 3).Select(_ => new byte[RuntimeMachine.Width * RuntimeMachine.Height * 4]).ToArray();
+        private readonly CancellationTokenSource _cancel = new();
+        private int _published = -1;
+        private int _reading = -1;
+        private long _sequence;
+        private long _consumed;
+        private long _missed;
+        private long _skipped;
+        private long _late;
+        private long _maxLateUs;
+        public long Frames => Interlocked.Read(ref _sequence);
+        public long MissedDeadlines => Interlocked.Read(ref _missed);
+        public long SkippedFrames => Interlocked.Read(ref _skipped);
+        public long LateStarts => Interlocked.Read(ref _late);
+        public long MaxLateUs => Interlocked.Read(ref _maxLateUs);
+
+        public RuntimeClock(RuntimeMachine machine, Func<(byte Joystick, ulong Matrix)> input)
+        {
+            _machine = machine;
+            _thread = new Thread(() => Run(input)) { IsBackground = true, Name = "C64 emulation" };
+            _thread.Start();
+        }
+
+        private void Run(Func<(byte Joystick, ulong Matrix)> input)
+        {
+            bool timer = timeBeginPeriod(1) == 0;
+            double period = Stopwatch.Frequency * 19656.0 / 985248.0;
+            double deadline = Stopwatch.GetTimestamp();
+            try
+            {
+                while (!_cancel.IsCancellationRequested && !_machine.Stopped)
+                {
+                    double remaining = deadline - Stopwatch.GetTimestamp();
+                    if (remaining > Stopwatch.Frequency * .003)
+                    {
+                        _cancel.Token.WaitHandle.WaitOne(1);
+                        continue;
+                    }
+                    if (remaining > 0)
+                    {
+                        Thread.SpinWait(64);
+                        continue;
+                    }
+                    long lateUs = (long)(-remaining * 1000000 / Stopwatch.Frequency);
+                    if (lateUs > 1000)
+                        Interlocked.Increment(ref _late);
+                    if (lateUs > MaxLateUs)
+                        Interlocked.Exchange(ref _maxLateUs, lateUs);
+                    var (joystick, matrix) = input();
+                    _machine.Frame(joystick, matrix);
+                    int slot;
+                    lock (_sync)
+                    {
+                        slot = 0;
+                        while (slot == _published || slot == _reading)
+                            slot++;
+                    }
+                    Buffer.BlockCopy(_machine.Pixels, 0, _buffers[slot], 0, _buffers[slot].Length);
+                    lock (_sync)
+                    {
+                        _published = slot;
+                        Interlocked.Increment(ref _sequence);
+                    }
+                    _machine.SignalStartup();
+                    deadline += period;
+                    if (Stopwatch.GetTimestamp() - deadline > period)
+                    {
+                        Interlocked.Increment(ref _missed);
+                        deadline = Stopwatch.GetTimestamp() + period;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "runtime-clock-error.log"), ex.ToString());
+            }
+            finally
+            {
+                if (timer)
+                    timeEndPeriod(1);
+            }
+        }
+
+        public bool CopyLatest(byte[] destination)
+        {
+            int slot;
+            lock (_sync)
+            {
+                if (_consumed == _sequence)
+                    return false;
+                Interlocked.Add(ref _skipped, _sequence - _consumed - 1);
+                _consumed = _sequence;
+                slot = _published;
+                _reading = slot;
+            }
+            try
+            {
+                Buffer.BlockCopy(_buffers[slot], 0, destination, 0, destination.Length);
+                return true;
+            }
+            finally
+            {
+                lock (_sync)
+                    _reading = -1;
+            }
+        }
+
+        public void Dispose()
+        {
+            _cancel.Cancel();
+            _thread.Join();
+            _cancel.Dispose();
+        }
+    }
+}

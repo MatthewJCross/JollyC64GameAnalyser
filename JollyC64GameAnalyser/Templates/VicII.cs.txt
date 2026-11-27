@@ -1,0 +1,42 @@
+namespace PROJECTNAME.Game
+{
+    internal sealed class VicII
+    {
+        public int Counter { get; set; }
+        public int Base { get; private set; }
+        public int Row { get; private set; }
+        public bool Active { get; private set; }
+
+        public void Reset()
+        {
+            Counter = 0;
+            Base = 0;
+            Row = 0;
+            Active = false;
+        }
+
+        public void BeginBadline()
+        {
+            Counter = Base;
+            Row = 0;
+            Active = true;
+        }
+
+        public void EndLine()
+        {
+            if (!Active)
+                return;
+
+            Counter = (Base + 40) & 1023;
+            if (Row == 7)
+            {
+                Base = Counter;
+                Active = false;
+            }
+            else
+            {
+                Row++;
+            }
+        }
+    }
+}

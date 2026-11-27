@@ -1,0 +1,309 @@
+using System.IO;
+
+namespace PROJECTNAME.Game;
+
+internal sealed partial class RuntimeMachine
+{
+    private readonly VicII _vicState = new();
+    private readonly bool[] _foreground = new bool[320];
+    private readonly byte[] _occupied = new byte[512];
+    private long _collisionReads;
+    private readonly bool _matrixDisplay = Environment.GetEnvironmentVariable("JOLLY_MATRIX_DISPLAY") != "0";
+    private readonly bool _displayTrace = Environment.GetEnvironmentVariable("JOLLY_DISPLAY_TRACE") == "1";
+    private readonly string[] _rasterTrace = new string[312];
+    private readonly byte[] _matrix = new byte[40];
+    private readonly byte[] _matrixColour = new byte[40];
+    private readonly bool _legacyVic = Environment.GetEnvironmentVariable("JOLLY_LEGACY_VIC") == "1";
+    private readonly byte[] _drawingPixels = new byte[Width * Height * 4];
+    private readonly bool _latchedGraphics = Environment.GetEnvironmentVariable("JOLLY_LATCHED_GRAPHICS") == "1";
+    private readonly byte[] _graphicsLine = new byte[40];
+    private readonly bool _scrollTrace = Environment.GetEnvironmentVariable("JOLLY_SCROLL_TRACE") == "1";
+    private readonly List<string> _scrollEvents = new();
+    private int _lastScrollD011 = -1;
+    private byte _fetchD011;
+    private byte _fetchD018;
+    private bool _denLatched;
+    private bool _verticalBorder = true;
+    private bool _spriteVerticalBorder = true;
+    private bool _badLine;
+    private readonly bool _dynamicBadlines = Environment.GetEnvironmentVariable("JOLLY_DYNAMIC_BADLINES") == "1";
+    private long _lateBadlines;
+    private int _lastFetchRaster = -1;
+
+    private void DisplayControlChanged(int raster, int cycle)
+    {
+        if (!_dynamicBadlines || _legacyVic) return;
+        var v = _hardware.Vic;
+        if (raster == 48 && (v[17] & 16) != 0)
+            _denLatched = true;
+        if (cycle < 14 || cycle > 54 || _lastFetchRaster != raster || _badLine || !_denLatched)
+            return;
+        if (raster < 48 || raster > 247 || (raster & 7) != (v[17] & 7))
+            return;
+
+        _badLine = true;
+        _lateBadlines++;
+        _fetchD011 = v[17];
+        _fetchD018 = v[24];
+        FetchMatrix();
+        // Approximate remaining DMA slots; do not charge elapsed slots again.
+        if (_runtimeTimingReady && _dmaTiming)
+        {
+            int remaining = Math.Min(40, 55 - cycle);
+            _dmaPending += remaining;
+            _badlineDmaCycles += remaining;
+        }
+        if (_scrollTrace)
+            _scrollEvents.Add($"frame={_frames}; raster={raster}; cycle={cycle}; lateBadline=True; D011={v[17]:X2}; VCBASE={_vicState.Base}; RC={_vicState.Row}");
+    }
+
+    private void AdvanceDisplay(int raster)
+    {
+        var v = _hardware.Vic;
+        if (raster == 0)
+        {
+            _vicState.Reset();
+            _denLatched = false;
+            _verticalBorder = true;
+            _spriteVerticalBorder = true;
+        }
+        if (raster == 48) _denLatched = (_dynamicBadlines && !_legacyVic && _denLatched) || (v[17] & 16) != 0;
+        _lastFetchRaster = raster;
+        int top = (v[17] & 8) != 0 ? 51 : 55;
+        int bottom = (v[17] & 8) != 0 ? 251 : 247;
+        if (raster == bottom)
+        {
+            _verticalBorder = true;
+            _spriteVerticalBorder = true;
+        }
+        if (raster == top && (v[17] & 16) != 0)
+        {
+            _verticalBorder = false;
+            _spriteVerticalBorder = false;
+        }
+        if (_scrollTrace && _lastScrollD011 != (v[17] & 127))
+        {
+            _lastScrollD011 = v[17] & 127;
+            _scrollEvents.Add($"frame={_frames}; raster={raster}; D011={v[17]:X2}; scroll={v[17] & 7}; VCBASE={_vicState.Base}; RC={_vicState.Row}");
+        }
+        _fetchD011 = v[17];
+        _fetchD018 = v[24];
+        _vicState.Counter = _vicState.Base;
+        _badLine = raster >= 48 && raster <= 247 && (raster & 7) == (v[17] & 7) && (_denLatched || (!_strictDisplay && (_legacyVic || (v[17] & 16) == 0)));
+        if (!_badLine)
+        {
+            FetchGraphicsLine();
+            return;
+        }
+        FetchMatrix();
+    }
+
+    private void FetchMatrix()
+    {
+        var v = _hardware.Vic;
+        // Compatibility mode exposes the first fetched character row even when DEN is clear.
+        if (!_strictDisplay && _vicState.Base == 0) _verticalBorder = false;
+        _vicState.BeginBadline();
+        if (_scrollTrace)
+            _scrollEvents.Add($"frame={_frames}; raster={_lastFetchRaster}; badline=True; D011={v[17]:X2}; D018={v[24]:X2}; VCBASE={_vicState.Base}; RC={_vicState.Row}");
+        int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+        int screen = bank + (v[24] >> 4) * 1024;
+        for (int column = 0; column < 40; column++)
+        {
+            int cell = (_vicState.Counter + column) & 1023;
+            _matrix[column] = VicRead(screen + cell);
+            _matrixColour[column] = _hardware.Colour[cell];
+        }
+        FetchGraphicsLine();
+    }
+
+    private void FetchGraphicsLine()
+    {
+        if (!_latchedGraphics || _legacyVic || !_vicState.Active)
+            return;
+
+        int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+        int chars = bank + ((_fetchD018 >> 1) & 7) * 2048;
+        int bitmap = bank + ((_fetchD018 & 8) != 0 ? 8192 : 0);
+        bool bm = (_fetchD011 & 32) != 0;
+        bool extended = !bm && (_fetchD011 & 64) != 0;
+        for (int column = 0; column < 40; column++)
+        {
+            int cell = (_vicState.Counter + column) & 1023;
+            int code = extended ? _matrix[column] & 63 : _matrix[column];
+            _graphicsLine[column] = (byte)VicRead(bm ? bitmap + cell * 8 + _vicState.Row : chars + code * 8 + _vicState.Row);
+        }
+    }
+
+    private void FinishDisplay()
+    {
+        _vicState.EndLine();
+    }
+    private static readonly uint[] Palette = [0x000000,0xFFFFFF,0x813338,0x75CEC8,0x8E3C97,0x56AC4D,0x2E2C9B,0xEDF171,0x8E5029,0x553800,0xC46C71,0x4A4A4A,0x7B7B7B,0xA9FF9F,0x706DEB,0xB2B2B2];
+
+    private byte VicRead(int address) => address is >= 0x1000 and < 0x2000 or >= 0x9000 and < 0xA000 ? _character[address & 4095] : _ram[address & 65535];
+    private void Put(int x, int y, int colour)
+    {
+        x += 32;
+        y += 36;
+        if ((uint)x >= Width || (uint)y >= Height) return;
+        uint rgb = Palette[colour & 15];
+        int p = (y * Width + x) * 4;
+        byte[] target = !_legacyVic && _scanline ? _drawingPixels : Pixels;
+        target[p] = (byte)rgb;
+        target[p + 1] = (byte)(rgb >> 8);
+        target[p + 2] = (byte)(rgb >> 16);
+        target[p + 3] = 255;
+    }
+    private void RenderLine(int line, bool draw, bool matrix, bool detect)
+    {
+        var v = _hardware.Vic;
+        int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+        int screen = bank + (v[24] >> 4) * 1024;
+        int chars = bank + ((v[24] >> 1) & 7) * 2048;
+        int bitmap = bank + ((v[24] & 8) != 0 ? 8192 : 0);
+        bool bm = (v[17] & 32) != 0;
+        bool mc = (v[22] & 16) != 0;
+        int scrollX = v[22] & 7;
+        int scrollY = (v[17] & 7) - 3;
+        int sourceY = line - scrollY;
+        var foreground = _foreground;
+        var occupied = _occupied;
+        Array.Clear(foreground);
+        Array.Clear(occupied);
+        if (draw)
+            for (int x = -32; x < 352; x++) Put(x, line, v[32]);
+        bool display = !_strictDisplay || (v[17] & 16) != 0;
+        int left = (v[22] & 8) != 0 ? 0 : 7;
+        int right = (v[22] & 8) != 0 ? 320 : 311;
+        bool rowVisible = line >= 0 && line < 200 && ((v[17] & 8) != 0 || (line >= 4 && line < 196));
+        if (matrix) rowVisible = !_verticalBorder && line >= -2 && line < 202;
+        int cachedColumn = -1;
+        int code = 0;
+        int colour = 0;
+        int bits = 0;
+        bool extended = !bm && (v[17] & 64) != 0;
+        for (int x = 0; x < 320; x++)
+        {
+            int sourceX = x - scrollX;
+            if (!display || !rowVisible || x < left || x >= right)
+            {
+                if (draw) Put(x, line, v[32]);
+                continue;
+            }
+            if (sourceX < 0 || (matrix ? !_vicState.Active : sourceY < 0 || sourceY >= 200))
+            {
+                if (draw) Put(x, line, v[33]);
+                continue;
+            }
+            int column = sourceX / 8;
+            if (column != cachedColumn)
+            {
+                cachedColumn = column;
+                int cell = matrix ? (_vicState.Counter + column) & 1023 : sourceY / 8 * 40 + column;
+                code = matrix ? _matrix[column] : VicRead(screen + cell);
+                colour = matrix ? _matrixColour[column] : _hardware.Colour[cell];
+                int row = matrix ? _vicState.Row : sourceY % 8;
+                bits = matrix && _latchedGraphics && !_legacyVic ? _graphicsLine[column] : VicRead(bm ? bitmap + cell * 8 + row : chars + (extended ? code & 63 : code) * 8 + row);
+            }
+            bool multi = mc && (bm || (colour & 8) != 0);
+            int n = multi ? (bits >> (6 - 2 * (sourceX % 8 / 2))) & 3 : (bits >> (7 - sourceX % 8)) & 1;
+            int c = bm ? (multi ? n switch { 0 => v[33], 1 => code >> 4, 2 => code & 15, _ => colour } : n == 0 ? code & 15 : code >> 4) : (multi ? n switch { 0 => v[33], 1 => v[34], 2 => v[35], _ => colour & 7 } : n == 0 ? v[extended ? 33 + (code >> 6) : 33] : colour);
+            if (!_legacyVic && bm && (v[17] & 64) != 0)
+                c = 0;
+            foreground[x] = multi ? (n & 2) != 0 : n != 0;
+            if (draw) Put(x, line, c);
+        }
+        for (int sprite = 7; sprite >= 0; sprite--)
+        {
+            int mask = 1 << sprite;
+            if ((v[21] & mask) == 0) continue;
+            int address = bank + VicRead(screen + 1016 + sprite) * 64;
+            int sx = v[sprite * 2] + (((v[16] >> sprite) & 1) * 256) - 24;
+            int sy = v[sprite * 2 + 1] - 50;
+            int dx = (v[29] & mask) != 0 ? 2 : 1;
+            int dy = (v[23] & mask) != 0 ? 2 : 1;
+            if (line < sy || line >= sy + 21 * dy) continue;
+            int y = (line - sy) / dy;
+            bool multi = (v[28] & mask) != 0;
+            for (int x = 0; x < 24; x++)
+            {
+                int spriteBits = VicRead(address + y * 3 + x / 8);
+                int n = multi ? (spriteBits >> (6 - 2 * ((x % 8) / 2))) & 3 : (spriteBits >> (7 - x % 8)) & 1;
+                if (n == 0) continue;
+                int c = multi ? n switch { 1 => v[37], 2 => v[39 + sprite], _ => v[38] } : v[39 + sprite];
+                for (int xx = 0; xx < dx; xx++)
+                {
+                    int px = sx + x * dx + xx;
+                    int slot = (px + 24) & 511;
+                    bool fg = (uint)px < 320 && foreground[px];
+                    if (detect && occupied[slot] != 0)
+                        _hardware.LatchCollision(30, (byte)(occupied[slot] | mask));
+                    occupied[slot] |= (byte)mask;
+                    if (detect && fg)
+                        _hardware.LatchCollision(31, (byte)mask);
+                    if (draw && ((!_spriteVerticalBorder && px >= left && px < right) || (!_strictDisplay && !_denLatched && (v[17] & 16) == 0)) && (!fg || (v[27] & mask) == 0))
+                        Put(px, line, c);
+                }
+            }
+        }
+    }
+    private void Render()
+    {
+        var v = _hardware.Vic;
+        for (int y = -36; y < 236; y++)
+            for (int x = -32; x < 352; x++) Put(x, y, v[32]);
+        int bank = ((~(_hardware.Cia2.Read(0, true) | ~_hardware.Cia2.Read(2, true))) & 3) * 16384;
+        int screen = bank + (v[24] >> 4) * 1024;
+        int chars = bank + ((v[24] >> 1) & 7) * 2048;
+        int bitmap = bank + ((v[24] & 8) != 0 ? 8192 : 0);
+        bool bm = (v[17] & 32) != 0;
+        bool mc = (v[22] & 16) != 0;
+        for (int cell = 0; cell < 1000; cell++)
+        {
+            int code = VicRead(screen + cell);
+            int colour = _hardware.Colour[cell];
+            for (int y = 0; y < 8; y++)
+            {
+                int bits = VicRead(bm ? bitmap + cell * 8 + y : chars + code * 8 + y);
+                for (int x = 0; x < 8; x++)
+                {
+                    bool multi = mc && (bm || (colour & 8) != 0);
+                    int n = multi ? (bits >> (6 - 2 * (x / 2))) & 3 : (bits >> (7 - x)) & 1;
+                    int c = bm ? (multi ? n switch { 0 => v[33], 1 => code >> 4, 2 => code & 15, _ => colour } : n == 0 ? code & 15 : code >> 4) : (multi ? n switch { 0 => v[33], 1 => v[34], 2 => v[35], _ => colour & 7 } : n == 0 ? v[33] : colour);
+                    Put(cell % 40 * 8 + x, cell / 40 * 8 + y, c);
+                }
+            }
+        }
+        for (int s = 7; s >= 0; s--)
+        {
+            if ((v[21] & (1 << s)) == 0) continue;
+            int address = bank + VicRead(screen + 1016 + s) * 64;
+            int sx = v[s * 2] + (((v[16] >> s) & 1) * 256) - 24;
+            int sy = v[s * 2 + 1] - 50;
+            int dx = (v[29] & (1 << s)) != 0 ? 2 : 1;
+            int dy = (v[23] & (1 << s)) != 0 ? 2 : 1;
+            bool multi = (v[28] & (1 << s)) != 0;
+            for (int y = 0; y < 21; y++)
+            for (int x = 0; x < 24; x++)
+            {
+                int bits = VicRead(address + y * 3 + x / 8);
+                int n = multi ? (bits >> (6 - 2 * ((x % 8) / 2))) & 3 : (bits >> (7 - x % 8)) & 1;
+                if (n == 0) continue;
+                int c = multi ? n switch { 1 => v[37], 2 => v[39 + s], _ => v[38] } : v[39 + s];
+                for (int yy = 0; yy < dy; yy++)
+                for (int xx = 0; xx < dx; xx++)
+                {
+                    int px = sx + x * dx + xx;
+                    int py = sy + y * dy + yy;
+                    int left = (v[22] & 8) != 0 ? 0 : 7;
+                    int right = (v[22] & 8) != 0 ? 320 : 311;
+                    int top = (v[17] & 8) != 0 ? 1 : 5;
+                    int bottom = (v[17] & 8) != 0 ? 201 : 197;
+                    if ((v[17] & 16) != 0 && px >= left && px < right && py >= top && py < bottom)
+                        Put(px, py, c);
+                }
+            }
+        }
+    }
+}
