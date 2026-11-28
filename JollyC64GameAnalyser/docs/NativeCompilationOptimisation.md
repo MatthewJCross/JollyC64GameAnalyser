@@ -1,0 +1,2 @@
+# Phase 73.116
+Batch code protection now uses one 8192-byte bitmap instead of repeated address patterns. Standalone routine generation retains its original checks. Dispatch is partitioned by high address byte, preserving address ownership and missing-address exceptions. Source size is reported. No changes to XAML or runtime feedback. Rebuild analyser, regenerate Beamrider and compare build time and continuous validation. Compilation not verified in this environment.

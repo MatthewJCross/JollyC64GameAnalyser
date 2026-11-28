@@ -110,8 +110,17 @@ namespace JollyC64GameAnalyser.Core.Bus
                     return false;
             }
 
-            if ((prg[next] != 0 || prg[next + 1] != 0) && value != next - 2 + 0x0801)
-                return false;
+            if (prg[next] != 0 || prg[next + 1] != 0)
+            {
+                int nextAddress = next - 2 + 0x0801;
+                // A packed loader can execute its BASIC line header itself:
+                // ANC #$08 (the link word), BCC to the linked machine code
+                // (the line number). ANC always clears carry with this mask.
+                bool headerTrampoline = value == 0x0801 && prg[2] == 0x0B && prg[3] == 0x08 &&
+                    prg[4] == 0x90 && 0x0805 + unchecked((sbyte)prg[5]) == nextAddress;
+                if (value != nextAddress && !headerTrampoline)
+                    return false;
+            }
 
             if (value >= 0x0801 + prg.Length - 2)
                 return false;

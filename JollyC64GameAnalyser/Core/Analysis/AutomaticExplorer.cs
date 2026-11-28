@@ -9,7 +9,7 @@ namespace JollyC64GameAnalyser.Core.Analysis
 
     public static class AutomaticExplorer
     {
-        public static ExplorationResult Run(Cpu6502 cpu, AnalysisBus bus, byte[] memory, RuntimeTrace trace, int limit, bool explore, CancellationToken token)
+        public static ExplorationResult Run(Cpu6502 cpu, AnalysisBus bus, byte[] memory, RuntimeTrace trace, int limit, bool explore, CancellationToken token, bool extendedNative = false)
         {
             var sprites = new Dictionary<(int Address, string Kind, int Colour, int Mc1, int Mc2, string Bytes), AssetRange>();
             var hardware = bus.Hardware;
@@ -52,9 +52,14 @@ namespace JollyC64GameAnalyser.Core.Analysis
                     token.ThrowIfCancellationRequested();
                     if (hardware is not null && explore && executed % 10000 == 0)
                     {
-                        byte input = inputs[(executed / 10000) % inputs.Length];
-                        hardware.Joystick1 = input;
-                        hardware.Joystick2 = input;
+                        // Preserve compatibility exploration; native discovery gives the intro time to finish,
+                        // then holds each input long enough for multiple game frames.
+                        int phase = extendedNative ? (executed - 2_000_000) / 100_000 : executed / 10000;
+                        byte input = extendedNative && executed < 2_000_000 ? (byte)0 : inputs[phase % inputs.Length];
+                        // Explore each port independently as well as both together.
+                        int port = extendedNative && phase >= 0 ? (phase / inputs.Length) % 3 : 2;
+                        hardware.Joystick1 = port == 1 ? (byte)0 : input;
+                        hardware.Joystick2 = port == 0 ? (byte)0 : input;
                     }
 
                     bus.Execute(cpu);

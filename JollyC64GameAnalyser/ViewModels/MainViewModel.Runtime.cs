@@ -37,6 +37,7 @@ public sealed partial class MainViewModel
         if(RuntimeEnabled)runtime??=new RuntimeTrace(Memory);
         bus.Runtime=RuntimeEnabled?runtime:null;}
     void ClearRuntime(){runtime=null;
+        ClearNativeAnalysis();
         if(bus!=null)bus.Runtime=null;
         RefreshRuntime();}
     void RefreshRuntime()

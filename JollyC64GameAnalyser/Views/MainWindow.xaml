@@ -78,6 +78,67 @@
                     <Button Content="Run 10000" Command="{Binding RunCpuCommand}"/>
                 </WrapPanel>
                 <TabControl>
+                    <TabItem Header="Native reconstruction">
+                        <DockPanel Margin="12">
+                            <WrapPanel DockPanel.Dock="Top">
+                                <TextBlock Text="Routine entry (hex)" VerticalAlignment="Center"/>
+                                <TextBox Text="{Binding NativeEntry, UpdateSourceTrigger=PropertyChanged}" Width="80" Height="30" Margin="4,0,0,0"/>
+                                <Button Content="Reconstruct routine" Command="{Binding NativeCommand}"/>
+                                <Button Content="Save C#" Command="{Binding NativeSaveCommand}"/>
+                                <Button Content="Analyse for native conversion" Command="{Binding NativeAnalyseCommand}"/>
+                                <Button Content="Validate selected routine" Command="{Binding NativeValidateCommand}"/>
+                                <Button Content="Export native candidates" Command="{Binding NativeBatchSaveCommand}"/>
+                                <Button Content="Generate native project" Command="{Binding NativeProjectSaveCommand}"/>
+                            </WrapPanel>
+                            <WrapPanel DockPanel.Dock="Top" Margin="0,4">
+                                <TextBlock Text="Startup entry (blank = auto)" VerticalAlignment="Center"/>
+                                <TextBox Text="{Binding NativeStartupEntry, UpdateSourceTrigger=PropertyChanged}" Width="80" Height="30" Margin="4,0,0,0"/>
+                                <TextBlock Text="Instruction limit" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                <TextBox Text="{Binding NativeExecutionLimit, UpdateSourceTrigger=PropertyChanged}" Width="100" Height="30" Margin="4,0,0,0"/>
+                                <CheckBox Content="Explore joystick input (extended)" IsChecked="{Binding NativeExploreInput}" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                <Button Content="Execute and analyse native" Command="{Binding NativeExecuteCommand}" Margin="4,0,0,0" Height="30"/>
+                                <Button Content="Cancel" Command="{Binding PauseCommand}"/>
+                            </WrapPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="Experimental native fragments from raw RAM; select a known subroutine entry. Caller and hardware contracts require verification." TextWrapping="Wrap" Margin="0,8"/>
+                            <DataGrid DockPanel.Dock="Top" ItemsSource="{Binding NativeRoutines}" SelectedItem="{Binding SelectedNativeRoutine}" AutoGenerateColumns="False" IsReadOnly="True" Height="180" Margin="0,0,0,8">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Address" Binding="{Binding Address}" Width="90"/>
+                                    <DataGridTextColumn Header="Instructions" Binding="{Binding Instructions}" Width="100"/>
+                                    <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="160"/>
+                                    <DataGridTextColumn Header="Calls" Binding="{Binding Calls}" Width="*"/>
+                                    <DataGridTextColumn Header="Validation" Binding="{Binding Validation}" Width="220"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                            <TabControl>
+                                <TabItem Header="Data symbols">
+                                    <DockPanel>
+                                        <WrapPanel DockPanel.Dock="Top">
+                                            <TextBlock Text="Address (hex)" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                            <TextBox Text="{Binding NativeSymbolAddress, UpdateSourceTrigger=PropertyChanged}" Width="80" Height="30" Margin="4,0,0,0"/>
+                                            <TextBlock Text="Name" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                            <TextBox Text="{Binding NativeSymbolName, UpdateSourceTrigger=PropertyChanged}" Width="180" Height="30" Margin="4,0,0,0"/>
+                                            <Button Content="Rename symbol" Command="{Binding NativeRenameSymbolCommand}" Margin="4,0,0,0" Height="30"/>
+                                        </WrapPanel>
+                                        <DataGrid ItemsSource="{Binding NativeDataSymbols}" AutoGenerateColumns="False" IsReadOnly="True">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="Address" Binding="{Binding Location}"/>
+                                                <DataGridTextColumn Header="Name" Binding="{Binding Name}"/>
+                                                <DataGridTextColumn Header="Kind" Binding="{Binding Kind}"/>
+                                                <DataGridTextColumn Header="Reads" Binding="{Binding Reads}"/>
+                                                <DataGridTextColumn Header="Writes" Binding="{Binding Writes}"/>
+                                                <DataGridTextColumn Header="Access" Binding="{Binding Access}" Width="*"/>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </DockPanel>
+                                </TabItem>
+                                <TabItem Header="Coverage"><TextBox Text="{Binding NativeCoverage, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></TabItem>
+                                <TabItem Header="Assembly"><TextBox Text="{Binding NativeAssembly, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></TabItem>
+                                <TabItem Header="Intermediate"><TextBox Text="{Binding NativeIntermediate, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></TabItem>
+                                <TabItem Header="C#"><TextBox Text="{Binding NativeCode, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></TabItem>
+                                <TabItem Header="Diagnostics"><TextBox Text="{Binding NativeDiagnostics, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></TabItem>
+                            </TabControl>
+                        </DockPanel>
+                    </TabItem>
                     <TabItem Header="Automatic analysis">
                         <StackPanel Margin="12">
                             <TextBlock Text="Automatic PRG to starter project" FontSize="20" Margin="0,0,0,12"/>

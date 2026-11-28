@@ -43,7 +43,7 @@ internal static class ProjectTemplate
                 File.Copy(shader, Path.Combine(output, Path.GetFileName(shader)));
             reference = """
 <Reference Include="Jolly2DEngine"><HintPath>Libraries/Jolly2DEngine.dll</HintPath><Private>true</Private></Reference>
-<PackageReference Include="NAudio" Version="3.1.0" />
+<PackageReference Include="NAudio" Version="3.3.0" />
 <PackageReference Include="Vortice.Direct3D11" Version="3.8.1" />
 <PackageReference Include="Vortice.DXGI" Version="3.8.1" />
 <Content Include="Libraries/Rendering/DirectX/Shaders/*.cso" Link="Rendering/DirectX/Shaders/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
@@ -78,9 +78,9 @@ internal static class ProjectTemplate
 """);
         Save("App.xaml.cs", "namespace PROJECTNAME;\npublic partial class App : System.Windows.Application { }\n");
         Save("MainWindow.xaml", """
-<Window x:Class="PROJECTNAME.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:dx="clr-namespace:Jolly2DEngine.Rendering.DirectX;assembly=Jolly2DEngine" Title="PROJECTNAME" Icon="Resources/Game.ico" Width="1000" Height="700" MinWidth="480" MinHeight="320" Background="#151B24" Foreground="#E4EAF0" WindowStyle="None" WindowStartupLocation="CenterScreen">
+<Window x:Class="PROJECTNAME.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:dx="clr-namespace:Jolly2DEngine.Rendering.DirectX;assembly=Jolly2DEngine" Title="PROJECTNAME" Icon="Resources/Game.ico" Width="1000" Height="700" MinWidth="480" MinHeight="320" Background="#151B24" Foreground="#E4EAF0" WindowStyle="None" ResizeMode="CanResize" WindowStartupLocation="CenterScreen">
     <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="48" ResizeBorderThickness="6" GlassFrameThickness="0" />
+        <WindowChrome CaptionHeight="48" ResizeBorderThickness="8" GlassFrameThickness="0" />
     </WindowChrome.WindowChrome>
     <Window.Resources>
         <ResourceDictionary>
@@ -106,7 +106,7 @@ internal static class ProjectTemplate
                 <Button Style="{StaticResource CloseButtonStyle}" WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="Close" Click="Close_Click" />
             </StackPanel>
         </Grid>
-        <dx:DirectXControl x:Name="GameView" />
+        <dx:DirectXControl x:Name="GameView" Margin="8,0,8,8" />
     </DockPanel>
 </Window>
 """);

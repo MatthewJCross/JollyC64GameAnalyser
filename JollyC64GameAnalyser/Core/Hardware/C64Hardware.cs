@@ -24,6 +24,19 @@ namespace JollyC64GameAnalyser.Core.Hardware
         public Action<int>? DisplayFetch { get; set; }
         public Action<int>? CyclesElapsed { get; set; }
         private int _cycle;
+        public object CaptureNativeState() => new { Ddr, Port, Raster, Cycle = _cycle, TotalCycles, Vic = (byte[])Vic.Clone(), Sid = (byte[])Sid.Clone(), Colour = (byte[])Colour.Clone(), Cia1 = Cia1.CaptureNativeState(), Cia2 = Cia2.CaptureNativeState(), KeyboardMatrix, Joystick1, Joystick2 };
+        public void RestoreNativeState(System.Text.Json.JsonElement state)
+        {
+            Ddr = state.GetProperty("Ddr").GetByte(); Port = state.GetProperty("Port").GetByte();
+            Raster = state.GetProperty("Raster").GetInt32(); _cycle = state.GetProperty("Cycle").GetInt32();
+            TotalCycles = state.GetProperty("TotalCycles").GetInt64();
+            state.GetProperty("Vic").GetBytesFromBase64().CopyTo(Vic, 0);
+            state.GetProperty("Sid").GetBytesFromBase64().CopyTo(Sid, 0);
+            state.GetProperty("Colour").GetBytesFromBase64().CopyTo(Colour, 0);
+            KeyboardMatrix = state.GetProperty("KeyboardMatrix").GetUInt64();
+            Joystick1 = state.GetProperty("Joystick1").GetByte(); Joystick2 = state.GetProperty("Joystick2").GetByte();
+            Cia1.RestoreNativeState(state.GetProperty("Cia1")); Cia2.RestoreNativeState(state.GetProperty("Cia2"));
+        }
         public long TotalCycles { get; private set; }
         public global::JollyC64GameAnalyser.Core.Export.SidCapture? Capture { get; private set; }
         private long captureStart;
@@ -288,6 +301,16 @@ namespace JollyC64GameAnalyser.Core.Hardware
             private int _mask;
 
             public bool CntHigh { get; set; } = true;
+            public object CaptureNativeState() => new { Registers = (byte[])_regs.Clone(), Latches = (int[])_latch.Clone(), Timers = (int[])_timer.Clone(), Flags = _flags, Mask = _mask, CntHigh };
+
+            public void RestoreNativeState(System.Text.Json.JsonElement state)
+            {
+                state.GetProperty("Registers").GetBytesFromBase64().CopyTo(_regs, 0);
+                int i = 0; foreach (var value in state.GetProperty("Latches").EnumerateArray()) _latch[i++] = value.GetInt32();
+                i = 0; foreach (var value in state.GetProperty("Timers").EnumerateArray()) _timer[i++] = value.GetInt32();
+                _flags = state.GetProperty("Flags").GetInt32(); _mask = state.GetProperty("Mask").GetInt32();
+                CntHigh = state.GetProperty("CntHigh").GetBoolean();
+            }
 
             public bool Irq => (_flags & _mask) != 0;
             public string DiagnosticState => $"TA={_timer[0]:X4},TB={_timer[1]:X4},LA={_latch[0]:X4},LB={_latch[1]:X4},CRA={_regs[14]:X2},CRB={_regs[15]:X2},ICR={_flags:X2},mask={_mask:X2},IRQ={Irq}";

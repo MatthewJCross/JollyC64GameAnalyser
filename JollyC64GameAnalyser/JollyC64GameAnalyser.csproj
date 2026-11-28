@@ -38,4 +38,7 @@
         <EmbeddedResource Include="Templates/Game/Game.ico" LogicalName="GeneratedGame.Resources/Game.ico" />
         <EmbeddedResource Include="Templates/Game/Game.png" LogicalName="GeneratedGame.Resources/Game.png" />
     </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+  </ItemGroup>
 </Project>
